@@ -18,6 +18,7 @@ import {
   saveAnnotation,
   saveBook,
   saveSettings,
+  updateBookMetadata,
   updateBookProgress,
 } from './lib/storage';
 import type {
@@ -170,6 +171,22 @@ export default function App() {
     [refreshBooks]
   );
 
+  const handleRenameBook = useCallback(
+    async (bookId: string, title: string, author: string) => {
+      await updateBookMetadata(bookId, { title, author });
+      await refreshBooks();
+    },
+    [refreshBooks]
+  );
+
+  const handleResetProgress = useCallback(
+    async (bookId: string) => {
+      await updateBookMetadata(bookId, { progress: 0, currentUnitIndex: 0, scrollRatio: 0 });
+      await refreshBooks();
+    },
+    [refreshBooks]
+  );
+
   const handleProgressUpdate = useCallback(
     async (
       bookId: string,
@@ -243,6 +260,8 @@ export default function App() {
         importError={errorMessage}
         onImportFiles={handleImportFiles}
         onOpenBook={handleOpenBook}
+        onRenameBook={handleRenameBook}
+        onResetProgress={handleResetProgress}
         onDeleteBook={handleDeleteBook}
         onThemeChange={(theme) => handleSettingsChange({ theme })}
         onOpenAndroidModal={() => setAndroidModalOpen(true)}

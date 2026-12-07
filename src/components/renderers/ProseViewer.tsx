@@ -14,6 +14,8 @@ interface ProseViewerProps {
   fontFamily: FontFamily;
   fontSize: number;
   lineHeight: number;
+  paragraphSpacing: number;
+  firstLineIndent: boolean;
   contentWidth: 'narrow' | 'medium' | 'wide';
   annotations: AnnotationRecord[];
   activeTtsSentenceText?: string;
@@ -63,6 +65,8 @@ export function ProseViewer({
   fontFamily,
   fontSize,
   lineHeight,
+  paragraphSpacing,
+  firstLineIndent,
   contentWidth,
   annotations,
   activeTtsSentenceText,
@@ -95,11 +99,16 @@ export function ProseViewer({
   return (
     <div className="w-full px-5 sm:px-8 py-8 pb-32">
       <article
-        className={`mx-auto ${maxWidthClass} ${fontClass} reader-prose transition-all duration-150`}
-        style={{
-          fontSize: `${fontSize}px`,
-          lineHeight,
-        }}
+        className={`mx-auto ${maxWidthClass} ${fontClass} reader-prose ${
+          firstLineIndent ? 'reader-prose-indent' : ''
+        } transition-all duration-150`}
+        style={
+          {
+            fontSize: `${fontSize}px`,
+            lineHeight,
+            '--reader-para-spacing': `${paragraphSpacing}px`,
+          } as React.CSSProperties
+        }
       >
         {visibleChapters.map(({ chapter, index }) => {
           const chapterAnnotations = annotations.filter(

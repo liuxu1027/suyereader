@@ -8,14 +8,19 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.IBinder
 import android.provider.OpenableColumns
+import android.view.KeyEvent
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -37,6 +42,7 @@ import com.suye.reader.tts.TtsPlaybackService
 import com.suye.reader.ui.BookshelfScreen
 import com.suye.reader.ui.ReaderScreen
 import com.suye.reader.ui.theme.SuyeReaderTheme
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -50,6 +56,10 @@ class MainActivity : ComponentActivity() {
     private var ttsService: TtsPlaybackService? = null
     private val ttsUiState = MutableStateFlow(TtsPlaybackState())
     private var serviceBound = false
+
+    private val volumeKeyEvents = MutableSharedFlow<Int>(extraBufferCapacity = 8)
+    private var isReadingModeActive = false
+    private var isVolumeKeyTurnEnabled = true
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -102,8 +112,19 @@ class MainActivity : ComponentActivity() {
             var activeBook by remember { mutableStateOf<BookEntity?>(null) }
             var parsedContent by remember { mutableStateOf<ParsedBookContent?>(null) }
             var isLoadingDoc by remember { mutableStateOf(false) }
+            var openErrorMessage by remember { mutableStateOf<String?>(null) }
             val ttsState by ttsUiState.collectAsState()
             val scope = rememberCoroutineScope()
+
+            LaunchedEffect(activeBook, settings.keepScreenOn, settings.volumeKeyTurnPage) {
+                isReadingModeActive = activeBook != null
+                isVolumeKeyTurnEnabled = settings.volumeKeyTurnPage
+                if (activeBook != null && settings.keepScreenOn) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
 
             SuyeReaderTheme(themeMode = settings.theme) {
                 val openedBook = activeBook
@@ -124,6 +145,7 @@ class MainActivity : ComponentActivity() {
                         annotations = annotations,
                         settings = settings,
                         ttsState = ttsState,
+                        volumeKeyEvents = volumeKeyEvents,
                         onBack = {
                             openedContent.cleanup()
                             parsedContent = null
@@ -168,32 +190,38 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         },
-                        onAddNote = { unitIdx, unitLabel, quote, note ->
+                        onAddHighlightOrNote = { unitIdx, unitLabel, quote, note, colorKey ->
                             scope.launch {
                                 database.annotationDao().insert(
                                     AnnotationEntity(
                                         id = UUID.randomUUID().toString(),
                                         bookId = openedBook.id,
-                                        kind = "note",
+                                        kind = if (note.isNullOrBlank()) "highlight" else "note",
                                         unitIndex = unitIdx,
                                         unitLabel = unitLabel,
                                         quote = quote,
                                         note = note,
+                                        colorKey = colorKey,
                                         createdAt = System.currentTimeMillis()
                                     )
                                 )
                             }
                         },
+                        onUpdateAnnotation = { annId, note, colorKey ->
+                            scope.launch {
+                                database.annotationDao().updateNoteAndColor(annId, note, colorKey)
+                            }
+                        },
                         onDeleteAnnotation = { annId ->
                             scope.launch { database.annotationDao().deleteById(annId) }
                         },
-                        onOpenTts = {
+                        onOpenTts = { startUnitIdx ->
                             val queue = TtsPlaybackService.splitChunksToSentences(openedContent.plainChunks)
                             ttsService?.loadBookQueue(
                                 bookId = openedBook.id,
                                 bookTitle = openedContent.title,
                                 items = queue,
-                                startUnitIndex = openedBook.currentUnitIndex,
+                                startUnitIndex = startUnitIdx,
                                 rate = settings.ttsRate,
                                 pitch = settings.ttsPitch,
                                 stopAfterChapter = settings.ttsStopAfterChapter
@@ -238,13 +266,24 @@ class MainActivity : ComponentActivity() {
                         onBookClick = { book ->
                             scope.launch {
                                 isLoadingDoc = true
-                                val parsed = runCatching { DocumentParser.parse(this@MainActivity, book) }
-                                    .getOrNull()
+                                val result = runCatching { DocumentParser.parse(this@MainActivity, book) }
                                 isLoadingDoc = false
-                                if (parsed != null) {
+                                result.onSuccess { parsed ->
                                     parsedContent = parsed
                                     activeBook = book
+                                }.onFailure { err ->
+                                    openErrorMessage = err.message ?: "无法解析该文档，请确认文件是否完整或受 DRM 保护。"
                                 }
+                            }
+                        },
+                        onRenameBook = { book, newTitle, newAuthor ->
+                            scope.launch {
+                                database.bookDao().updateMetadata(book.id, newTitle, newAuthor)
+                            }
+                        },
+                        onResetProgress = { book ->
+                            scope.launch {
+                                database.bookDao().resetProgress(book.id)
                             }
                         },
                         onDeleteBook = { book ->
@@ -255,8 +294,38 @@ class MainActivity : ComponentActivity() {
                         }
                     )
                 }
+
+                val errMsg = openErrorMessage
+                if (errMsg != null) {
+                    AlertDialog(
+                        onDismissRequest = { openErrorMessage = null },
+                        title = { Text("打开文档失败") },
+                        text = { Text(errMsg) },
+                        confirmButton = {
+                            Button(onClick = { openErrorMessage = null }) {
+                                Text("确定")
+                            }
+                        }
+                    )
+                }
             }
         }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (isReadingModeActive && isVolumeKeyTurnEnabled && event.action == KeyEvent.ACTION_DOWN) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_VOLUME_UP -> {
+                    volumeKeyEvents.tryEmit(-1)
+                    return true
+                }
+                KeyEvent.KEYCODE_VOLUME_DOWN -> {
+                    volumeKeyEvents.tryEmit(1)
+                    return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onNewIntent(intent: Intent) {

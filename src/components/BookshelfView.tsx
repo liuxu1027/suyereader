@@ -9,11 +9,15 @@ import {
   Image as ImageIcon,
   List,
   Moon,
+  MoreVertical,
+  Pencil,
+  RotateCcw,
   Search,
   Smartphone,
   Sun,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { formatLabel } from '../lib/formatParsers';
 import type { BookRecord, FormatCategory, ThemeMode } from '../types/reader';
@@ -25,6 +29,8 @@ interface BookshelfViewProps {
   importError: string | null;
   onImportFiles: (files: FileList | File[]) => void;
   onOpenBook: (book: BookRecord) => void;
+  onRenameBook: (bookId: string, title: string, author: string) => void;
+  onResetProgress: (bookId: string) => void;
   onDeleteBook: (bookId: string) => void;
   onThemeChange: (theme: ThemeMode) => void;
   onOpenAndroidModal: () => void;
@@ -112,6 +118,8 @@ export function BookshelfView({
   importError,
   onImportFiles,
   onOpenBook,
+  onRenameBook,
+  onResetProgress,
   onDeleteBook,
   onThemeChange,
   onOpenAndroidModal,
@@ -122,6 +130,13 @@ export function BookshelfView({
   const [viewLayout, setViewLayout] = useState<'grid' | 'list'>('grid');
   const [isDragging, setIsDragging] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [renameTarget, setRenameTarget] = useState<{
+    id: string;
+    title: string;
+    author: string;
+  } | null>(null);
+  const [detailTarget, setDetailTarget] = useState<BookRecord | null>(null);
 
   const filteredBooks = books.filter((book) => {
     if (!matchCategory(book, category)) return false;
@@ -428,31 +443,73 @@ export function BookshelfView({
                     </div>
                   </button>
 
-                  {!book.isSample && (
-                    <div className="shrink-0">
-                      {confirmDeleteId === book.id ? (
+                  <div className="relative shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOpenMenuId((cur) => (cur === book.id ? null : book.id))
+                      }
+                      className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg text-[var(--paper-subtle)] hover:text-[var(--paper-ink)] hover:bg-[var(--paper-surface)] transition-colors"
+                      aria-label={`更多操作 ${book.title}`}
+                    >
+                      <MoreVertical className="w-4 h-4" />
+                    </button>
+
+                    {openMenuId === book.id && (
+                      <div className="absolute right-0 bottom-full mb-1 z-30 w-40 rounded-xl border border-[var(--paper-border)] bg-[var(--paper-elevated)] shadow-lg py-1 text-xs">
                         <button
                           type="button"
                           onClick={() => {
-                            onDeleteBook(book.id);
-                            setConfirmDeleteId(null);
+                            setOpenMenuId(null);
+                            setRenameTarget({
+                              id: book.id,
+                              title: book.title,
+                              author: book.author,
+                            });
                           }}
-                          className="min-h-[32px] px-2 text-[11px] font-medium text-red-700 dark:text-red-300 bg-red-100 dark:bg-red-950/60 rounded"
+                          className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-[var(--paper-surface)]"
                         >
-                          确认移除
+                          <Pencil className="w-3.5 h-3.5" />
+                          编辑书名作者
                         </button>
-                      ) : (
                         <button
                           type="button"
-                          onClick={() => setConfirmDeleteId(book.id)}
-                          className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-[var(--paper-subtle)] hover:text-red-600 hover:bg-[var(--paper-surface)] transition-colors"
-                          aria-label={`移除 ${book.title}`}
+                          onClick={() => {
+                            setOpenMenuId(null);
+                            setDetailTarget(book);
+                          }}
+                          className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-[var(--paper-surface)]"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          <BookOpen className="w-3.5 h-3.5" />
+                          查看文档详情
                         </button>
-                      )}
-                    </div>
-                  )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenuId(null);
+                            onResetProgress(book.id);
+                          }}
+                          className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-[var(--paper-surface)]"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          重置阅读进度
+                        </button>
+                        {!book.isSample && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOpenMenuId(null);
+                              setConfirmDeleteId(book.id);
+                            }}
+                            className="w-full px-3 py-2 text-left flex items-center gap-2 text-red-600 dark:text-red-400 hover:bg-[var(--paper-surface)]"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            从书架移除
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
             ))}
@@ -501,22 +558,37 @@ export function BookshelfView({
                     </span>
                   </div>
 
-                  {!book.isSample && (
+                  <div className="flex items-center gap-1 shrink-0">
                     <button
                       type="button"
-                      onClick={() => {
-                        if (confirmDeleteId === book.id) {
-                          onDeleteBook(book.id);
-                          setConfirmDeleteId(null);
-                        } else {
-                          setConfirmDeleteId(book.id);
-                        }
-                      }}
-                      className="min-h-[40px] px-2.5 rounded-lg text-xs text-[var(--paper-subtle)] hover:text-red-600 hover:bg-[var(--paper-surface)] transition-colors"
+                      onClick={() =>
+                        setRenameTarget({
+                          id: book.id,
+                          title: book.title,
+                          author: book.author,
+                        })
+                      }
+                      className="min-h-[36px] px-2.5 rounded-lg text-xs text-[var(--paper-muted)] hover:text-[var(--paper-ink)] hover:bg-[var(--paper-surface)] transition-colors"
                     >
-                      {confirmDeleteId === book.id ? '确认删除' : '移除'}
+                      编辑
                     </button>
-                  )}
+                    <button
+                      type="button"
+                      onClick={() => setDetailTarget(book)}
+                      className="min-h-[36px] px-2.5 rounded-lg text-xs text-[var(--paper-muted)] hover:text-[var(--paper-ink)] hover:bg-[var(--paper-surface)] transition-colors"
+                    >
+                      详情
+                    </button>
+                    {!book.isSample && (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(book.id)}
+                        className="min-h-[36px] px-2.5 rounded-lg text-xs text-[var(--paper-subtle)] hover:text-red-600 hover:bg-[var(--paper-surface)] transition-colors"
+                      >
+                        移除
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             ))}
@@ -538,6 +610,163 @@ export function BookshelfView({
           </button>
         </div>
       </footer>
+
+      {/* Rename Modal */}
+      {renameTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 backdrop-blur-sm">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              onRenameBook(
+                renameTarget.id,
+                renameTarget.title.trim() || '未命名文档',
+                renameTarget.author.trim() || '未知作者'
+              );
+              setRenameTarget(null);
+            }}
+            className="w-full max-w-md rounded-2xl border border-[var(--paper-border)] bg-[var(--paper-elevated)] p-5 shadow-xl space-y-4"
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-[var(--paper-border)]">
+              <h3 className="text-base font-medium">编辑书目信息</h3>
+              <button
+                type="button"
+                onClick={() => setRenameTarget(null)}
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg hover:bg-[var(--paper-surface)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-3 text-xs">
+              <label className="block space-y-1">
+                <span className="text-[var(--paper-muted)]">书名 / 文档名称</span>
+                <input
+                  type="text"
+                  value={renameTarget.title}
+                  onChange={(e) =>
+                    setRenameTarget((prev) => (prev ? { ...prev, title: e.target.value } : prev))
+                  }
+                  className="w-full min-h-[40px] px-3 rounded-lg border border-[var(--paper-border)] bg-[var(--paper-bg)] text-sm text-[var(--paper-ink)] focus:outline-none focus:border-[var(--paper-accent)]"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-[var(--paper-muted)]">作者 / 来源</span>
+                <input
+                  type="text"
+                  value={renameTarget.author}
+                  onChange={(e) =>
+                    setRenameTarget((prev) => (prev ? { ...prev, author: e.target.value } : prev))
+                  }
+                  className="w-full min-h-[40px] px-3 rounded-lg border border-[var(--paper-border)] bg-[var(--paper-bg)] text-sm text-[var(--paper-ink)] focus:outline-none focus:border-[var(--paper-accent)]"
+                />
+              </label>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRenameTarget(null)}
+                className="min-h-[38px] px-4 rounded-lg border border-[var(--paper-border)] text-xs"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                className="min-h-[38px] px-4 rounded-lg bg-[var(--paper-accent)] text-[var(--paper-accent-ink)] text-xs font-medium"
+              >
+                保存
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Details Modal */}
+      {detailTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-[var(--paper-border)] bg-[var(--paper-elevated)] p-5 shadow-xl space-y-4">
+            <div className="flex items-center justify-between pb-2 border-b border-[var(--paper-border)]">
+              <h3 className="text-base font-medium">文档详情</h3>
+              <button
+                type="button"
+                onClick={() => setDetailTarget(null)}
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg hover:bg-[var(--paper-surface)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <dl className="space-y-2.5 text-xs">
+              <div className="flex justify-between gap-4">
+                <dt className="text-[var(--paper-muted)]">书名</dt>
+                <dd className="text-right font-medium">{detailTarget.title}</dd>
+              </div>
+              <div className="flex justify-between gap-4">
+                <dt className="text-[var(--paper-muted)]">作者/来源</dt>
+                <dd className="text-right">{detailTarget.author}</dd>
+              </div>
+              <div className="flex justify-between gap-4">
+                <dt className="text-[var(--paper-muted)]">格式</dt>
+                <dd className="text-right">
+                  {formatLabel(detailTarget.format, detailTarget.extension)} (.{detailTarget.extension})
+                </dd>
+              </div>
+              <div className="flex justify-between gap-4">
+                <dt className="text-[var(--paper-muted)]">大小</dt>
+                <dd className="text-right tabular-nums">{formatFileSize(detailTarget.fileSize)}</dd>
+              </div>
+              <div className="flex justify-between gap-4">
+                <dt className="text-[var(--paper-muted)]">阅读进度</dt>
+                <dd className="text-right tabular-nums">
+                  {detailTarget.progress}%（第 {detailTarget.currentUnitIndex + 1} /{' '}
+                  {Math.max(1, detailTarget.totalUnits)} 节页）
+                </dd>
+              </div>
+              <div className="flex justify-between gap-4">
+                <dt className="text-[var(--paper-muted)]">最近阅读</dt>
+                <dd className="text-right">{formatDateShort(detailTarget.lastReadAt || detailTarget.addedAt)}</dd>
+              </div>
+            </dl>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setDetailTarget(null)}
+                className="min-h-[38px] px-4 rounded-lg bg-[var(--paper-accent)] text-[var(--paper-accent-ink)] text-xs font-medium"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Confirm Modal */}
+      {confirmDeleteId && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 backdrop-blur-sm">
+          <div className="w-full max-w-sm rounded-2xl border border-[var(--paper-border)] bg-[var(--paper-elevated)] p-5 shadow-xl space-y-4">
+            <h3 className="text-base font-medium">确认移除文档</h3>
+            <p className="text-xs text-[var(--paper-muted)] leading-relaxed">
+              将从本地书架移除该文档及其书签与阅读批注，确认继续吗？
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteId(null)}
+                className="min-h-[38px] px-4 rounded-lg border border-[var(--paper-border)] text-xs"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onDeleteBook(confirmDeleteId);
+                  setConfirmDeleteId(null);
+                }}
+                className="min-h-[38px] px-4 rounded-lg bg-red-600 text-white text-xs font-medium"
+              >
+                移除
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

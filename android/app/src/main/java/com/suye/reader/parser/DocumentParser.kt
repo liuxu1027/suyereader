@@ -9,7 +9,9 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.text.Html
 import android.util.Xml
+import com.suye.reader.model.BlockKind
 import com.suye.reader.model.BookEntity
+import com.suye.reader.model.DocumentBlock
 import com.suye.reader.model.DocumentFormat
 import com.suye.reader.model.DocumentSection
 import com.suye.reader.model.OutlineNode
@@ -233,15 +235,24 @@ object DocumentParser {
         }
 
         val sections = mutableListOf<DocumentSection>()
-        spine.forEachIndexed { idx, idRef ->
+        spine.forEachIndexed { _, idRef ->
             val path = manifest[idRef] ?: return@forEachIndexed
             val htmlBytes = entries[path] ?: return@forEachIndexed
             val htmlText = decodeSmartText(htmlBytes)
-            val plain = Html.fromHtml(htmlText, Html.FROM_HTML_MODE_COMPACT).toString().trim()
+            val (blocks, paragraphs) = extractHtmlBlocks(htmlText)
+            val plain = paragraphs.joinToString("\n\n")
             if (plain.isEmpty()) return@forEachIndexed
-            val paragraphs = plain.split(Regex("\n+")).map { it.trim() }.filter { it.isNotEmpty() }
-            val heading = paragraphs.firstOrNull()?.take(36) ?: "第 ${sections.size + 1} 章"
-            sections.add(DocumentSection(title = heading, paragraphs = paragraphs, plainText = plain))
+            val heading = blocks.firstOrNull {
+                it.kind == BlockKind.HEADING_1 || it.kind == BlockKind.HEADING_2
+            }?.text?.take(42) ?: paragraphs.firstOrNull()?.take(36) ?: "第 ${sections.size + 1} 章"
+            sections.add(
+                DocumentSection(
+                    title = heading,
+                    paragraphs = paragraphs,
+                    plainText = plain,
+                    blocks = blocks
+                )
+            )
         }
 
         if (sections.isEmpty()) {
@@ -303,6 +314,7 @@ object DocumentParser {
         val xmlBytes = docXmlBytes ?: throw IllegalStateException("未找到 DOCX 正文内容 (word/document.xml)。")
 
         val paragraphs = mutableListOf<String>()
+        val blocks = mutableListOf<DocumentBlock>()
         val outline = mutableListOf<OutlineNode>()
         val parser = Xml.newPullParser()
         parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true)
@@ -332,8 +344,25 @@ object DocumentParser {
                         val line = currentPara.toString().trim()
                         if (line.isNotEmpty()) {
                             paragraphs.add(line)
-                            if (currentStyle.contains("Heading", ignoreCase = true) || currentStyle.startsWith("1") || currentStyle.startsWith("2")) {
-                                outline.add(OutlineNode(title = line, level = 1, unitIndex = 0))
+                            val kind = when {
+                                currentStyle.contains("Heading1", ignoreCase = true) ||
+                                    currentStyle == "1" ||
+                                    currentStyle.contains("Title", ignoreCase = true) -> BlockKind.HEADING_1
+                                currentStyle.contains("Heading2", ignoreCase = true) ||
+                                    currentStyle == "2" -> BlockKind.HEADING_2
+                                currentStyle.contains("Heading", ignoreCase = true) ||
+                                    currentStyle.startsWith("3") -> BlockKind.HEADING_3
+                                currentStyle.contains("Quote", ignoreCase = true) -> BlockKind.QUOTE
+                                else -> BlockKind.BODY
+                            }
+                            blocks.add(DocumentBlock(kind = kind, text = line))
+                            if (kind == BlockKind.HEADING_1 || kind == BlockKind.HEADING_2 || kind == BlockKind.HEADING_3) {
+                                val lvl = when (kind) {
+                                    BlockKind.HEADING_1 -> 1
+                                    BlockKind.HEADING_2 -> 2
+                                    else -> 3
+                                }
+                                outline.add(OutlineNode(title = line, level = lvl, unitIndex = 0))
                             }
                         }
                     }
@@ -343,7 +372,12 @@ object DocumentParser {
         }
 
         val fullText = paragraphs.joinToString("\n\n")
-        val section = DocumentSection(title = title, paragraphs = paragraphs, plainText = fullText)
+        val section = DocumentSection(
+            title = title,
+            paragraphs = paragraphs,
+            plainText = fullText,
+            blocks = blocks
+        )
         return ParsedBookContent(
             format = DocumentFormat.DOCX,
             title = title,
@@ -613,35 +647,170 @@ object DocumentParser {
         return buildMarkdownContent(raw, title, author)
     }
 
+    internal fun extractHtmlBlocks(rawHtml: String): Pair<List<DocumentBlock>, List<String>> {
+        val cleanedHtml = rawHtml
+            .replace(Regex("(?is)<(script|style|head)[^>]*>.*?</\\1>"), "")
+        val tagged = cleanedHtml
+            .replace(Regex("(?is)<h1[^>]*>(.*?)</h1>")) { "\n@@H1@@" + stripTags(it.groupValues[1]) + "\n" }
+            .replace(Regex("(?is)<h2[^>]*>(.*?)</h2>")) { "\n@@H2@@" + stripTags(it.groupValues[1]) + "\n" }
+            .replace(Regex("(?is)<h[3-6][^>]*>(.*?)</h[3-6]>")) { "\n@@H3@@" + stripTags(it.groupValues[1]) + "\n" }
+            .replace(Regex("(?is)<blockquote[^>]*>(.*?)</blockquote>")) { "\n@@QUOTE@@" + stripTags(it.groupValues[1]) + "\n" }
+            .replace(Regex("(?is)<pre[^>]*>(.*?)</pre>")) { "\n@@CODE@@" + stripTags(it.groupValues[1]) + "\n" }
+
+        val plain = Html.fromHtml(tagged, Html.FROM_HTML_MODE_COMPACT).toString()
+        val blocks = mutableListOf<DocumentBlock>()
+        val paragraphs = mutableListOf<String>()
+
+        plain.split(Regex("\n+")).forEach { rawLine ->
+            val line = rawLine.trim()
+            if (line.isEmpty()) return@forEach
+            val (kind, text) = when {
+                line.startsWith("@@H1@@") -> BlockKind.HEADING_1 to line.removePrefix("@@H1@@").trim()
+                line.startsWith("@@H2@@") -> BlockKind.HEADING_2 to line.removePrefix("@@H2@@").trim()
+                line.startsWith("@@H3@@") -> BlockKind.HEADING_3 to line.removePrefix("@@H3@@").trim()
+                line.startsWith("@@QUOTE@@") -> BlockKind.QUOTE to line.removePrefix("@@QUOTE@@").trim()
+                line.startsWith("@@CODE@@") -> BlockKind.CODE to line.removePrefix("@@CODE@@").trim()
+                else -> BlockKind.BODY to line
+            }
+            if (text.isNotEmpty()) {
+                blocks.add(DocumentBlock(kind = kind, text = text))
+                paragraphs.add(text)
+            }
+        }
+        return blocks to paragraphs
+    }
+
+    private fun stripTags(fragment: String): String {
+        return Html.fromHtml(fragment, Html.FROM_HTML_MODE_COMPACT)
+            .toString()
+            .replace("\n", " ")
+            .trim()
+    }
+
     private fun buildMarkdownContent(raw: String, title: String, author: String): ParsedBookContent {
         val lines = raw.replace("\r\n", "\n").split("\n")
         val outline = mutableListOf<OutlineNode>()
-        val paragraphs = mutableListOf<String>()
+        val sections = mutableListOf<DocumentSection>()
+
+        var currentSectionTitle = title
+        val currentBlocks = mutableListOf<DocumentBlock>()
+        val currentParagraphs = mutableListOf<String>()
+        var inCodeBlock = false
+        val codeBuffer = StringBuilder()
+
+        fun flushSection() {
+            if (currentBlocks.isNotEmpty()) {
+                val plain = currentParagraphs.joinToString("\n\n")
+                sections.add(
+                    DocumentSection(
+                        title = currentSectionTitle,
+                        paragraphs = currentParagraphs.toList(),
+                        plainText = plain,
+                        blocks = currentBlocks.toList()
+                    )
+                )
+                currentBlocks.clear()
+                currentParagraphs.clear()
+            }
+        }
+
+        val h2Count = lines.count { it.trim().startsWith("## ") }
 
         for (line in lines) {
             val trimmed = line.trim()
-            if (trimmed.startsWith("#")) {
-                val level = trimmed.takeWhile { it == '#' }.length.coerceIn(1, 3)
-                val heading = trimmed.drop(level).trim()
-                if (heading.isNotEmpty()) {
-                    outline.add(OutlineNode(heading, level, 0))
-                    paragraphs.add("【$heading】")
+            if (trimmed.startsWith("```")) {
+                if (inCodeBlock) {
+                    val codeText = codeBuffer.toString().trimEnd()
+                    if (codeText.isNotEmpty()) {
+                        currentBlocks.add(DocumentBlock(BlockKind.CODE, codeText))
+                        currentParagraphs.add(codeText)
+                    }
+                    codeBuffer.clear()
+                    inCodeBlock = false
+                } else {
+                    inCodeBlock = true
                 }
-            } else if (trimmed.isNotEmpty()) {
-                val cleaned = trimmed
-                    .replace(Regex("[*_`>]"), "")
-                    .trim()
-                if (cleaned.isNotEmpty()) paragraphs.add(cleaned)
+                continue
+            }
+            if (inCodeBlock) {
+                codeBuffer.appendLine(line)
+                continue
+            }
+
+            when {
+                trimmed.startsWith("###") -> {
+                    val heading = trimmed.dropWhile { it == '#' }.trim()
+                    if (heading.isNotEmpty()) {
+                        outline.add(OutlineNode(heading, 3, sections.size))
+                        currentBlocks.add(DocumentBlock(BlockKind.HEADING_3, heading))
+                        currentParagraphs.add(heading)
+                    }
+                }
+                trimmed.startsWith("##") -> {
+                    val heading = trimmed.dropWhile { it == '#' }.trim()
+                    if (heading.isNotEmpty()) {
+                        if (h2Count >= 2 && currentBlocks.isNotEmpty()) {
+                            flushSection()
+                        }
+                        if (h2Count >= 2) {
+                            currentSectionTitle = heading
+                        }
+                        outline.add(OutlineNode(heading, 2, sections.size))
+                        currentBlocks.add(DocumentBlock(BlockKind.HEADING_2, heading))
+                        currentParagraphs.add(heading)
+                    }
+                }
+                trimmed.startsWith("#") -> {
+                    val heading = trimmed.dropWhile { it == '#' }.trim()
+                    if (heading.isNotEmpty()) {
+                        outline.add(OutlineNode(heading, 1, sections.size))
+                        currentBlocks.add(DocumentBlock(BlockKind.HEADING_1, heading))
+                        currentParagraphs.add(heading)
+                    }
+                }
+                trimmed.startsWith(">") -> {
+                    val quote = trimmed.dropWhile { it == '>' || it == ' ' }
+                        .replace(Regex("\\*\\*(.+?)\\*\\*"), "$1")
+                        .replace(Regex("\\*(.+?)\\*"), "$1")
+                        .trim()
+                    if (quote.isNotEmpty()) {
+                        currentBlocks.add(DocumentBlock(BlockKind.QUOTE, quote))
+                        currentParagraphs.add(quote)
+                    }
+                }
+                trimmed == "---" || trimmed == "***" -> {
+                    // visual separator handled by layout spacing
+                }
+                trimmed.isNotEmpty() -> {
+                    val cleaned = trimmed
+                        .replace(Regex("!\\[([^\\]]*)]\\([^)]*\\)"), "$1")
+                        .replace(Regex("\\[([^\\]]+)]\\([^)]*\\)"), "$1")
+                        .replace(Regex("\\*\\*(.+?)\\*\\*"), "$1")
+                        .replace(Regex("__(.+?)__"), "$1")
+                        .replace(Regex("`([^`]+)`"), "$1")
+                        .trim()
+                    if (cleaned.isNotEmpty()) {
+                        currentBlocks.add(DocumentBlock(BlockKind.BODY, cleaned))
+                        currentParagraphs.add(cleaned)
+                    }
+                }
             }
         }
-        val plain = paragraphs.joinToString("\n\n")
+        flushSection()
+
+        if (sections.isEmpty()) {
+            sections.add(DocumentSection(title = title, paragraphs = listOf(raw), plainText = raw))
+        }
+
         return ParsedBookContent(
             format = DocumentFormat.MARKDOWN,
             title = title,
             author = author,
-            outline = outline.ifEmpty { listOf(OutlineNode(title, 1, 0)) },
-            sections = listOf(DocumentSection(title = title, paragraphs = paragraphs, plainText = plain)),
-            plainChunks = listOf("全文" to plain)
+            outline = outline.ifEmpty {
+                sections.mapIndexed { idx, s -> OutlineNode(s.title, 1, idx) }
+            },
+            sections = sections,
+            plainChunks = sections.map { it.title to it.plainText }
         )
     }
 
@@ -670,7 +839,8 @@ object DocumentParser {
                         DocumentSection(
                             title = currentTitle,
                             paragraphs = currentParas.toList(),
-                            plainText = currentParas.joinToString("\n\n")
+                            plainText = currentParas.joinToString("\n\n"),
+                            blocks = currentParas.map { DocumentBlock(BlockKind.BODY, it) }
                         )
                     )
                     currentParas.clear()
@@ -685,7 +855,8 @@ object DocumentParser {
                 DocumentSection(
                     title = currentTitle,
                     paragraphs = currentParas.toList(),
-                    plainText = currentParas.joinToString("\n\n")
+                    plainText = currentParas.joinToString("\n\n"),
+                    blocks = currentParas.map { DocumentBlock(BlockKind.BODY, it) }
                 )
             )
         }
@@ -707,14 +878,17 @@ object DocumentParser {
         author: String
     ): ParsedBookContent {
         val raw = decodeSmartText(readBytes(context, uri))
-        val plain = Html.fromHtml(raw, Html.FROM_HTML_MODE_COMPACT).toString().trim()
-        val paras = plain.split(Regex("\n+")).map { it.trim() }.filter { it.isNotEmpty() }
+        val (blocks, paras) = extractHtmlBlocks(raw)
+        val plain = paras.joinToString("\n\n")
         return ParsedBookContent(
             format = DocumentFormat.HTML,
             title = title,
             author = author,
-            outline = listOf(OutlineNode(title, 1, 0)),
-            sections = listOf(DocumentSection(title, paras, plain)),
+            outline = blocks.filter {
+                it.kind == BlockKind.HEADING_1 || it.kind == BlockKind.HEADING_2
+            }.map { OutlineNode(it.text, if (it.kind == BlockKind.HEADING_1) 1 else 2, 0) }
+                .ifEmpty { listOf(OutlineNode(title, 1, 0)) },
+            sections = listOf(DocumentSection(title, paras, plain, blocks)),
             plainChunks = listOf("网页正文" to plain)
         )
     }

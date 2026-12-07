@@ -31,6 +31,8 @@ export interface ReaderSettings {
   fontFamily: FontFamily;
   fontSize: number; // 14 - 28 px
   lineHeight: number; // 1.4 - 2.2
+  paragraphSpacing: number; // 8 - 28 px
+  firstLineIndent: boolean;
   contentWidth: 'narrow' | 'medium' | 'wide';
   pageLayout: PageLayoutMode;
   comicViewMode: ComicViewMode;

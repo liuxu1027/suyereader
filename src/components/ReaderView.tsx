@@ -579,6 +579,8 @@ export function ReaderView({
             fontFamily={settings.fontFamily}
             fontSize={settings.fontSize}
             lineHeight={settings.lineHeight}
+            paragraphSpacing={settings.paragraphSpacing}
+            firstLineIndent={settings.firstLineIndent}
             contentWidth={settings.contentWidth}
             annotations={annotations}
             activeTtsSentenceText={ttsPlaying ? sentences[ttsSentenceIdx]?.text : undefined}
@@ -1093,6 +1095,47 @@ export function ReaderView({
                           </button>
                         ))}
                       </div>
+                    </div>
+
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-[var(--paper-muted)]">段落间距</span>
+                      <div className="flex items-center gap-1.5">
+                        {[
+                          { v: 10, label: '紧凑' },
+                          { v: 16, label: '适中' },
+                          { v: 24, label: '疏朗' },
+                        ].map((sp) => (
+                          <button
+                            key={sp.v}
+                            type="button"
+                            onClick={() => onSettingsChange({ paragraphSpacing: sp.v })}
+                            className={`min-h-[34px] px-2.5 rounded-lg border ${
+                              Math.abs(settings.paragraphSpacing - sp.v) < 3
+                                ? 'border-[var(--paper-accent)] bg-[var(--paper-accent-soft)] text-[var(--paper-accent)] font-medium'
+                                : 'border-[var(--paper-border)] bg-[var(--paper-bg)]'
+                            }`}
+                          >
+                            {sp.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-[var(--paper-muted)]">中文首行缩进</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onSettingsChange({ firstLineIndent: !settings.firstLineIndent })
+                        }
+                        className={`min-h-[34px] px-3 rounded-lg border transition-colors ${
+                          settings.firstLineIndent
+                            ? 'border-[var(--paper-accent)] bg-[var(--paper-accent-soft)] text-[var(--paper-accent)] font-medium'
+                            : 'border-[var(--paper-border)] bg-[var(--paper-bg)] text-[var(--paper-ink)]'
+                        }`}
+                      >
+                        {settings.firstLineIndent ? '已开启' : '已关闭'}
+                      </button>
                     </div>
                   </>
                 )}

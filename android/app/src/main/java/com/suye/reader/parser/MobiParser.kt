@@ -313,11 +313,21 @@ object MobiParser {
 
         val sections = mutableListOf<DocumentSection>()
         for (part in rawParts) {
-            val plain = Html.fromHtml(part, Html.FROM_HTML_MODE_COMPACT).toString().trim()
+            val (blocks, paras) = DocumentParser.extractHtmlBlocks(part)
+            val plain = paras.joinToString("\n\n")
             if (plain.isEmpty()) continue
-            val paras = plain.split(Regex("\n+")).map { it.trim() }.filter { it.isNotEmpty() }
-            val secTitle = paras.firstOrNull()?.take(36) ?: "第 ${sections.size + 1} 节"
-            sections.add(DocumentSection(title = secTitle, paragraphs = paras, plainText = plain))
+            val secTitle = blocks.firstOrNull {
+                it.kind == com.suye.reader.model.BlockKind.HEADING_1 ||
+                    it.kind == com.suye.reader.model.BlockKind.HEADING_2
+            }?.text?.take(42) ?: paras.firstOrNull()?.take(36) ?: "第 ${sections.size + 1} 节"
+            sections.add(
+                DocumentSection(
+                    title = secTitle,
+                    paragraphs = paras,
+                    plainText = plain,
+                    blocks = blocks
+                )
+            )
         }
 
         if (sections.isEmpty()) {

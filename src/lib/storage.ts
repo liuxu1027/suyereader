@@ -12,6 +12,8 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   fontFamily: 'serif',
   fontSize: 18,
   lineHeight: 1.8,
+  paragraphSpacing: 16,
+  firstLineIndent: false,
   contentWidth: 'medium',
   pageLayout: 'scroll',
   comicViewMode: 'single',
@@ -91,6 +93,26 @@ export async function saveBook(book: BookRecord, buffer?: ArrayBuffer): Promise<
 export async function updateBookProgress(
   bookId: string,
   patch: Partial<Pick<BookRecord, 'progress' | 'currentUnitIndex' | 'scrollRatio' | 'totalUnits' | 'lastReadAt'>>
+): Promise<void> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_BOOKS, 'readwrite');
+    const store = tx.objectStore(STORE_BOOKS);
+    const getReq = store.get(bookId);
+    getReq.onsuccess = () => {
+      const existing = getReq.result as BookRecord | undefined;
+      if (existing) {
+        store.put({ ...existing, ...patch });
+      }
+    };
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function updateBookMetadata(
+  bookId: string,
+  patch: Partial<Pick<BookRecord, 'title' | 'author' | 'progress' | 'currentUnitIndex' | 'scrollRatio'>>
 ): Promise<void> {
   const db = await openDB();
   return new Promise((resolve, reject) => {

@@ -10,6 +10,9 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import com.suye.reader.model.AnnotationEntity
 import com.suye.reader.model.BookEntity
+import com.suye.reader.model.ComicViewMode
+import com.suye.reader.model.MarginPreset
+import com.suye.reader.model.PageLayoutMode
 import com.suye.reader.model.ReaderFontFamily
 import com.suye.reader.model.ReaderSettings
 import com.suye.reader.model.ThemeMode
@@ -25,6 +28,12 @@ interface BookDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(book: BookEntity)
+
+    @Query("UPDATE books SET title = :title, author = :author WHERE id = :bookId")
+    suspend fun updateMetadata(bookId: String, title: String, author: String)
+
+    @Query("UPDATE books SET progress = 0, currentUnitIndex = 0 WHERE id = :bookId")
+    suspend fun resetProgress(bookId: String)
 
     @Query("UPDATE books SET progress = :progress, currentUnitIndex = :unitIndex, totalUnits = :totalUnits, lastReadAt = :lastReadAt WHERE id = :bookId")
     suspend fun updateProgress(
@@ -46,6 +55,9 @@ interface AnnotationDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(annotation: AnnotationEntity)
+
+    @Query("UPDATE annotations SET note = :note, colorKey = :colorKey WHERE id = :id")
+    suspend fun updateNoteAndColor(id: String, note: String?, colorKey: String)
 
     @Query("DELETE FROM annotations WHERE id = :id")
     suspend fun deleteById(id: String)
@@ -91,12 +103,34 @@ class PreferencesStore(context: Context) {
                 prefs.getString("fontFamily", ReaderFontFamily.SERIF.name) ?: ReaderFontFamily.SERIF.name
             )
         }.getOrDefault(ReaderFontFamily.SERIF)
+        val margin = runCatching {
+            MarginPreset.valueOf(
+                prefs.getString("marginPreset", MarginPreset.MEDIUM.name) ?: MarginPreset.MEDIUM.name
+            )
+        }.getOrDefault(MarginPreset.MEDIUM)
+        val pageLayout = runCatching {
+            PageLayoutMode.valueOf(
+                prefs.getString("pageLayout", PageLayoutMode.PAGINATED.name) ?: PageLayoutMode.PAGINATED.name
+            )
+        }.getOrDefault(PageLayoutMode.PAGINATED)
+        val comicMode = runCatching {
+            ComicViewMode.valueOf(
+                prefs.getString("comicViewMode", ComicViewMode.SINGLE.name) ?: ComicViewMode.SINGLE.name
+            )
+        }.getOrDefault(ComicViewMode.SINGLE)
 
         return ReaderSettings(
             theme = theme,
             fontFamily = font,
             fontSizeSp = prefs.getFloat("fontSizeSp", 18f),
             lineHeightMultiplier = prefs.getFloat("lineHeight", 1.75f),
+            paragraphSpacingDp = prefs.getFloat("paragraphSpacingDp", 14f),
+            marginPreset = margin,
+            firstLineIndent = prefs.getBoolean("firstLineIndent", false),
+            pageLayout = pageLayout,
+            comicViewMode = comicMode,
+            volumeKeyTurnPage = prefs.getBoolean("volumeKeyTurnPage", true),
+            keepScreenOn = prefs.getBoolean("keepScreenOn", false),
             ttsRate = prefs.getFloat("ttsRate", 1.0f),
             ttsPitch = prefs.getFloat("ttsPitch", 1.0f),
             ttsSleepMinutes = 0,
@@ -110,6 +144,13 @@ class PreferencesStore(context: Context) {
             .putString("fontFamily", settings.fontFamily.name)
             .putFloat("fontSizeSp", settings.fontSizeSp)
             .putFloat("lineHeight", settings.lineHeightMultiplier)
+            .putFloat("paragraphSpacingDp", settings.paragraphSpacingDp)
+            .putString("marginPreset", settings.marginPreset.name)
+            .putBoolean("firstLineIndent", settings.firstLineIndent)
+            .putString("pageLayout", settings.pageLayout.name)
+            .putString("comicViewMode", settings.comicViewMode.name)
+            .putBoolean("volumeKeyTurnPage", settings.volumeKeyTurnPage)
+            .putBoolean("keepScreenOn", settings.keepScreenOn)
             .putFloat("ttsRate", settings.ttsRate)
             .putFloat("ttsPitch", settings.ttsPitch)
             .putBoolean("stopAfterChapter", settings.ttsStopAfterChapter)

@@ -129,8 +129,12 @@
 
 .reader-prose p {
   margin-top: 0;
-  margin-bottom: 1.05em;
+  margin-bottom: var(--reader-para-spacing, 1.05em);
   text-align: justify;
+}
+
+.reader-prose-indent p {
+  text-indent: 2em;
 }
 
 .reader-prose blockquote {

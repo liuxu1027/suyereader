@@ -52,8 +52,52 @@ enum class ThemeMode(val label: String) {
 enum class ReaderFontFamily(val label: String) {
     SERIF("宋体"),
     SANS("黑体"),
+    KAI("楷韵"),
     MONO("等宽")
 }
+
+enum class MarginPreset(val label: String, val horizontalDp: Int) {
+    NARROW("窄边距", 14),
+    MEDIUM("适中", 24),
+    WIDE("宽留白", 36)
+}
+
+enum class PageLayoutMode(val label: String) {
+    PAGINATED("左右分页"),
+    SCROLL("连续滚动")
+}
+
+enum class ComicViewMode(val label: String) {
+    SINGLE("单页翻阅"),
+    WEBTOON("条漫长图")
+}
+
+enum class HighlightColor(val key: String, val label: String, val argb: Long) {
+    AMBER("amber", "琥珀", 0x59F59E0B),
+    SAGE("sage", "青绿", 0x4A22C55E),
+    SKY("sky", "天青", 0x4A38BDF8),
+    TERRACOTTA("terracotta", "赤陶", 0x4AEA580C);
+
+    companion object {
+        fun fromKey(key: String?): HighlightColor {
+            return entries.firstOrNull { it.key == key } ?: AMBER
+        }
+    }
+}
+
+enum class BlockKind {
+    HEADING_1,
+    HEADING_2,
+    HEADING_3,
+    QUOTE,
+    CODE,
+    BODY
+}
+
+data class DocumentBlock(
+    val kind: BlockKind,
+    val text: String
+)
 
 @Entity(tableName = "books")
 data class BookEntity(
@@ -94,6 +138,13 @@ data class ReaderSettings(
     val fontFamily: ReaderFontFamily = ReaderFontFamily.SERIF,
     val fontSizeSp: Float = 18f,
     val lineHeightMultiplier: Float = 1.75f,
+    val paragraphSpacingDp: Float = 14f,
+    val marginPreset: MarginPreset = MarginPreset.MEDIUM,
+    val firstLineIndent: Boolean = false,
+    val pageLayout: PageLayoutMode = PageLayoutMode.PAGINATED,
+    val comicViewMode: ComicViewMode = ComicViewMode.SINGLE,
+    val volumeKeyTurnPage: Boolean = true,
+    val keepScreenOn: Boolean = false,
     val ttsRate: Float = 1.0f,
     val ttsPitch: Float = 1.0f,
     val ttsSleepMinutes: Int = 0,
@@ -109,7 +160,8 @@ data class OutlineNode(
 data class DocumentSection(
     val title: String,
     val paragraphs: List<String>,
-    val plainText: String
+    val plainText: String,
+    val blocks: List<DocumentBlock> = paragraphs.map { DocumentBlock(BlockKind.BODY, it) }
 )
 
 data class SheetTable(
