@@ -1,0 +1,429 @@
+package com.suye.reader.tts
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.media.MediaMetadata
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.os.Binder
+import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import androidx.core.app.NotificationCompat
+import com.suye.reader.MainActivity
+import com.suye.reader.model.TtsPlaybackState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import java.util.Locale
+
+data class TtsSentenceItem(
+    val unitIndex: Int,
+    val unitLabel: String,
+    val text: String
+)
+
+class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
+
+    companion object {
+        private const val CHANNEL_ID = "suye_tts_playback"
+        private const val NOTIFICATION_ID = 1042
+
+        const val ACTION_PLAY_PAUSE = "com.suye.reader.tts.PLAY_PAUSE"
+        const val ACTION_PREV = "com.suye.reader.tts.PREV"
+        const val ACTION_NEXT = "com.suye.reader.tts.NEXT"
+        const val ACTION_STOP = "com.suye.reader.tts.STOP"
+
+        fun splitChunksToSentences(chunks: List<Pair<String, String>>): List<TtsSentenceItem> {
+            val result = mutableListOf<TtsSentenceItem>()
+            chunks.forEachIndexed { unitIdx, (label, text) ->
+                val cleaned = text.replace("\r\n", "\n").trim()
+                if (cleaned.isEmpty()) return@forEachIndexed
+                val parts = cleaned.split(Regex("(?<=[。！？；.!?\\n])\\s*"))
+                    .map { it.trim() }
+                    .filter { it.length >= 2 }
+                for (p in parts) {
+                    if (p.length > 180) {
+                        p.chunked(160).forEach { sub ->
+                            if (sub.isNotBlank()) result.add(TtsSentenceItem(unitIdx, label, sub.trim()))
+                        }
+                    } else {
+                        result.add(TtsSentenceItem(unitIdx, label, p))
+                    }
+                }
+            }
+            return result
+        }
+    }
+
+    inner class LocalBinder : Binder() {
+        fun getService(): TtsPlaybackService = this@TtsPlaybackService
+    }
+
+    private val binder = LocalBinder()
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var mediaSession: MediaSession? = null
+    private var audioManager: AudioManager? = null
+    private var focusRequest: AudioFocusRequest? = null
+    private var sleepJob: Job? = null
+
+    private var queue: List<TtsSentenceItem> = emptyList()
+
+    private val _state = MutableStateFlow(TtsPlaybackState())
+    val state: StateFlow<TtsPlaybackState> = _state.asStateFlow()
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        tts = TextToSpeech(this, this)
+
+        mediaSession = MediaSession(this, "SuyeReaderTts").apply {
+            setCallback(object : MediaSession.Callback() {
+                override fun onPlay() = resumeOrPlay()
+                override fun onPause() = pausePlayback()
+                override fun onSkipToNext() = nextSentence()
+                override fun onSkipToPrevious() = prevSentence()
+                override fun onStop() = stopPlayback()
+            })
+            isActive = true
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_PLAY_PAUSE -> if (_state.value.isPlaying) pausePlayback() else resumeOrPlay()
+            ACTION_PREV -> prevSentence()
+            ACTION_NEXT -> nextSentence()
+            ACTION_STOP -> stopPlayback()
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onInit(status: Int) {
+        if (status == TextToSpeech.SUCCESS) {
+            val res = tts?.setLanguage(Locale.SIMPLIFIED_CHINESE)
+            if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                tts?.language = Locale.getDefault()
+            }
+            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {}
+                override fun onDone(utteranceId: String?) {
+                    serviceScope.launch {
+                        if (!_state.value.isPlaying) return@launch
+                        val curIdx = _state.value.currentSentenceIndex
+                        val nextIdx = curIdx + 1
+                        if (nextIdx >= queue.size) {
+                            pausePlayback()
+                            return@launch
+                        }
+                        val curItem = queue.getOrNull(curIdx)
+                        val nextItem = queue.getOrNull(nextIdx)
+                        if (_state.value.stopAfterChapter && curItem != null && nextItem != null &&
+                            curItem.unitIndex != nextItem.unitIndex
+                        ) {
+                            _state.value = _state.value.copy(
+                                isPlaying = false,
+                                currentSentenceIndex = nextIdx,
+                                currentUnitIndex = nextItem.unitIndex,
+                                currentUnitLabel = nextItem.unitLabel,
+                                currentSentenceText = nextItem.text
+                            )
+                            updateMediaSessionAndNotification()
+                            return@launch
+                        }
+                        speakAt(nextIdx)
+                    }
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    serviceScope.launch { pausePlayback() }
+                }
+            })
+            ttsReady = true
+        }
+    }
+
+    fun loadBookQueue(
+        bookId: String,
+        bookTitle: String,
+        items: List<TtsSentenceItem>,
+        startUnitIndex: Int,
+        rate: Float,
+        pitch: Float,
+        stopAfterChapter: Boolean
+    ) {
+        if (_state.value.bookId == bookId && queue.isNotEmpty()) {
+            _state.value = _state.value.copy(
+                speechRate = rate,
+                pitch = pitch,
+                stopAfterChapter = stopAfterChapter
+            )
+            return
+        }
+        queue = items
+        val startIdx = items.indexOfFirst { it.unitIndex >= startUnitIndex }.coerceAtLeast(0)
+        val first = items.getOrNull(startIdx)
+        _state.value = _state.value.copy(
+            isPlaying = false,
+            bookId = bookId,
+            bookTitle = bookTitle,
+            currentSentenceIndex = startIdx,
+            totalSentences = items.size,
+            currentUnitIndex = first?.unitIndex ?: 0,
+            currentUnitLabel = first?.unitLabel ?: "",
+            currentSentenceText = first?.text ?: "",
+            speechRate = rate,
+            pitch = pitch,
+            stopAfterChapter = stopAfterChapter
+        )
+    }
+
+    fun resumeOrPlay() {
+        if (queue.isEmpty()) return
+        if (requestAudioFocus()) {
+            speakAt(_state.value.currentSentenceIndex)
+        }
+    }
+
+    fun speakAt(index: Int) {
+        val item = queue.getOrNull(index) ?: return
+        _state.value = _state.value.copy(
+            isPlaying = true,
+            currentSentenceIndex = index,
+            currentUnitIndex = item.unitIndex,
+            currentUnitLabel = item.unitLabel,
+            currentSentenceText = item.text
+        )
+        if (ttsReady) {
+            tts?.setSpeechRate(_state.value.speechRate.coerceIn(0.5f, 2.2f))
+            tts?.setPitch(_state.value.pitch.coerceIn(0.6f, 1.5f))
+            val params = Bundle().apply {
+                putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "suye_$index")
+            }
+            tts?.speak(item.text, TextToSpeech.QUEUE_FLUSH, params, "suye_$index")
+        }
+        startAsForeground()
+        updateMediaSessionAndNotification()
+    }
+
+    fun pausePlayback() {
+        tts?.stop()
+        _state.value = _state.value.copy(isPlaying = false)
+        updateMediaSessionAndNotification()
+        stopForeground(STOP_FOREGROUND_DETACH)
+    }
+
+    fun stopPlayback() {
+        sleepJob?.cancel()
+        tts?.stop()
+        abandonAudioFocus()
+        _state.value = _state.value.copy(isPlaying = false, sleepRemainingSeconds = 0)
+        updateMediaSessionAndNotification()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+    }
+
+    fun nextSentence() {
+        val next = (_state.value.currentSentenceIndex + 1).coerceAtMost((queue.size - 1).coerceAtLeast(0))
+        if (_state.value.isPlaying) speakAt(next) else previewIndex(next)
+    }
+
+    fun prevSentence() {
+        val prev = (_state.value.currentSentenceIndex - 1).coerceAtLeast(0)
+        if (_state.value.isPlaying) speakAt(prev) else previewIndex(prev)
+    }
+
+    private fun previewIndex(index: Int) {
+        val item = queue.getOrNull(index) ?: return
+        _state.value = _state.value.copy(
+            currentSentenceIndex = index,
+            currentUnitIndex = item.unitIndex,
+            currentUnitLabel = item.unitLabel,
+            currentSentenceText = item.text
+        )
+        updateMediaSessionAndNotification()
+    }
+
+    fun updateRateAndPitch(rate: Float, pitch: Float) {
+        _state.value = _state.value.copy(speechRate = rate, pitch = pitch)
+        if (_state.value.isPlaying) {
+            speakAt(_state.value.currentSentenceIndex)
+        }
+    }
+
+    fun setStopAfterChapter(enabled: Boolean) {
+        _state.value = _state.value.copy(stopAfterChapter = enabled)
+    }
+
+    fun setSleepTimerMinutes(minutes: Int) {
+        sleepJob?.cancel()
+        if (minutes <= 0) {
+            _state.value = _state.value.copy(sleepRemainingSeconds = 0)
+            return
+        }
+        sleepJob = serviceScope.launch {
+            var remaining = minutes * 60
+            while (remaining > 0) {
+                _state.value = _state.value.copy(sleepRemainingSeconds = remaining)
+                delay(1000L)
+                remaining--
+            }
+            pausePlayback()
+            _state.value = _state.value.copy(sleepRemainingSeconds = 0)
+        }
+    }
+
+    private fun requestAudioFocus(): Boolean {
+        val am = audioManager ?: return true
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setOnAudioFocusChangeListener { change ->
+                if (change == AudioManager.AUDIOFOCUS_LOSS ||
+                    change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                ) {
+                    pausePlayback()
+                }
+            }
+            .build()
+        focusRequest = req
+        return am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+    }
+
+    private fun abandonAudioFocus() {
+        focusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
+    }
+
+    private fun startAsForeground() {
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun updateMediaSessionAndNotification() {
+        val st = _state.value
+        val playbackState = PlaybackState.Builder()
+            .setActions(
+                PlaybackState.ACTION_PLAY or
+                    PlaybackState.ACTION_PAUSE or
+                    PlaybackState.ACTION_SKIP_TO_NEXT or
+                    PlaybackState.ACTION_SKIP_TO_PREVIOUS or
+                    PlaybackState.ACTION_STOP
+            )
+            .setState(
+                if (st.isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
+                st.currentSentenceIndex.toLong(),
+                st.speechRate
+            )
+            .build()
+        mediaSession?.setPlaybackState(playbackState)
+        mediaSession?.setMetadata(
+            MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, st.bookTitle)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, st.currentUnitLabel)
+                .build()
+        )
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIFICATION_ID, buildNotification())
+    }
+
+    private fun buildNotification(): Notification {
+        val st = _state.value
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        fun actionPendingIntent(action: String, code: Int): PendingIntent {
+            val intent = Intent(this, TtsPlaybackService::class.java).apply { this.action = action }
+            return PendingIntent.getService(
+                this,
+                code,
+                intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+        }
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle(st.bookTitle.ifEmpty { "素页阅览听书" })
+            .setContentText(st.currentSentenceText.ifEmpty { st.currentUnitLabel })
+            .setContentIntent(openIntent)
+            .setOngoing(st.isPlaying)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .addAction(
+                android.R.drawable.ic_media_previous,
+                "上一句",
+                actionPendingIntent(ACTION_PREV, 1)
+            )
+            .addAction(
+                if (st.isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
+                if (st.isPlaying) "暂停" else "朗读",
+                actionPendingIntent(ACTION_PLAY_PAUSE, 2)
+            )
+            .addAction(
+                android.R.drawable.ic_media_next,
+                "下一句",
+                actionPendingIntent(ACTION_NEXT, 3)
+            )
+            .build()
+    }
+
+    private fun createNotificationChannel() {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "听书语音朗读",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "后台及锁屏听书播放控制"
+        }
+        manager.createNotificationChannel(channel)
+    }
+
+    override fun onDestroy() {
+        sleepJob?.cancel()
+        tts?.stop()
+        tts?.shutdown()
+        mediaSession?.release()
+        abandonAudioFocus()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+}

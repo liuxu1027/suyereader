@@ -1,0 +1,118 @@
+package com.suye.reader.data
+
+import android.content.Context
+import androidx.room.Dao
+import androidx.room.Database
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.Room
+import androidx.room.RoomDatabase
+import com.suye.reader.model.AnnotationEntity
+import com.suye.reader.model.BookEntity
+import com.suye.reader.model.ReaderFontFamily
+import com.suye.reader.model.ReaderSettings
+import com.suye.reader.model.ThemeMode
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface BookDao {
+    @Query("SELECT * FROM books ORDER BY lastReadAt DESC")
+    fun observeAll(): Flow<List<BookEntity>>
+
+    @Query("SELECT COUNT(*) FROM books")
+    suspend fun count(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(book: BookEntity)
+
+    @Query("UPDATE books SET progress = :progress, currentUnitIndex = :unitIndex, totalUnits = :totalUnits, lastReadAt = :lastReadAt WHERE id = :bookId")
+    suspend fun updateProgress(
+        bookId: String,
+        progress: Int,
+        unitIndex: Int,
+        totalUnits: Int,
+        lastReadAt: Long
+    )
+
+    @Query("DELETE FROM books WHERE id = :bookId")
+    suspend fun deleteById(bookId: String)
+}
+
+@Dao
+interface AnnotationDao {
+    @Query("SELECT * FROM annotations WHERE bookId = :bookId ORDER BY createdAt DESC")
+    fun observeForBook(bookId: String): Flow<List<AnnotationEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(annotation: AnnotationEntity)
+
+    @Query("DELETE FROM annotations WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM annotations WHERE bookId = :bookId")
+    suspend fun deleteForBook(bookId: String)
+}
+
+@Database(
+    entities = [BookEntity::class, AnnotationEntity::class],
+    version = 1,
+    exportSchema = false
+)
+abstract class AppDatabase : RoomDatabase() {
+    abstract fun bookDao(): BookDao
+    abstract fun annotationDao(): AnnotationDao
+
+    companion object {
+        @Volatile
+        private var INSTANCE: AppDatabase? = null
+
+        fun getInstance(context: Context): AppDatabase {
+            return INSTANCE ?: synchronized(this) {
+                Room.databaseBuilder(
+                    context.applicationContext,
+                    AppDatabase::class.java,
+                    "suye_reader.db"
+                ).build().also { INSTANCE = it }
+            }
+        }
+    }
+}
+
+class PreferencesStore(context: Context) {
+    private val prefs = context.getSharedPreferences("suye_reader_prefs", Context.MODE_PRIVATE)
+
+    fun loadSettings(): ReaderSettings {
+        val theme = runCatching {
+            ThemeMode.valueOf(prefs.getString("theme", ThemeMode.DAY.name) ?: ThemeMode.DAY.name)
+        }.getOrDefault(ThemeMode.DAY)
+        val font = runCatching {
+            ReaderFontFamily.valueOf(
+                prefs.getString("fontFamily", ReaderFontFamily.SERIF.name) ?: ReaderFontFamily.SERIF.name
+            )
+        }.getOrDefault(ReaderFontFamily.SERIF)
+
+        return ReaderSettings(
+            theme = theme,
+            fontFamily = font,
+            fontSizeSp = prefs.getFloat("fontSizeSp", 18f),
+            lineHeightMultiplier = prefs.getFloat("lineHeight", 1.75f),
+            ttsRate = prefs.getFloat("ttsRate", 1.0f),
+            ttsPitch = prefs.getFloat("ttsPitch", 1.0f),
+            ttsSleepMinutes = 0,
+            ttsStopAfterChapter = prefs.getBoolean("stopAfterChapter", false)
+        )
+    }
+
+    fun saveSettings(settings: ReaderSettings) {
+        prefs.edit()
+            .putString("theme", settings.theme.name)
+            .putString("fontFamily", settings.fontFamily.name)
+            .putFloat("fontSizeSp", settings.fontSizeSp)
+            .putFloat("lineHeight", settings.lineHeightMultiplier)
+            .putFloat("ttsRate", settings.ttsRate)
+            .putFloat("ttsPitch", settings.ttsPitch)
+            .putBoolean("stopAfterChapter", settings.ttsStopAfterChapter)
+            .apply()
+    }
+}

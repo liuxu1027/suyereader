@@ -1,0 +1,6 @@
+{
+  "name": "素页阅览 · Suye Reader",
+  "description": "本地优先的全格式文档阅读器与有声听书工作台，支持 PDF、EPUB、DOCX、XLSX、CBZ、Markdown、代码等主流格式，并附带完整原生 Android Kotlin 工程与 GitHub Actions 构建配置。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

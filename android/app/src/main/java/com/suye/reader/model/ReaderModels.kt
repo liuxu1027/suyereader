@@ -1,0 +1,149 @@
+package com.suye.reader.model
+
+import android.graphics.Bitmap
+import androidx.room.Entity
+import androidx.room.PrimaryKey
+
+enum class DocumentFormat(val label: String) {
+    PDF("PDF"),
+    EPUB("EPUB"),
+    MOBI("MOBI"),
+    AZW3("AZW3"),
+    DOCX("DOCX"),
+    XLSX("XLSX"),
+    CSV("CSV"),
+    CBZ("CBZ"),
+    IMAGE("图像"),
+    MARKDOWN("Markdown"),
+    TXT("TXT"),
+    HTML("HTML"),
+    JSON("JSON"),
+    CODE("代码");
+
+    companion object {
+        fun fromExtension(ext: String): DocumentFormat? {
+            return when (ext.lowercase()) {
+                "pdf" -> PDF
+                "epub" -> EPUB
+                "mobi", "prc" -> MOBI
+                "azw3", "azw" -> AZW3
+                "docx" -> DOCX
+                "xlsx", "xls" -> XLSX
+                "csv", "tsv" -> CSV
+                "cbz" -> CBZ
+                "png", "jpg", "jpeg", "webp", "gif", "bmp" -> IMAGE
+                "md", "markdown" -> MARKDOWN
+                "txt", "log" -> TXT
+                "html", "htm" -> HTML
+                "json" -> JSON
+                "xml", "yaml", "yml", "kt", "java", "ts", "tsx", "js", "py", "rs", "go", "c", "cpp", "css", "sql", "sh" -> CODE
+                else -> null
+            }
+        }
+    }
+}
+
+enum class ThemeMode(val label: String) {
+    DAY("日间纸白"),
+    SEPIA("羊皮纸"),
+    NIGHT("深邃夜间")
+}
+
+enum class ReaderFontFamily(val label: String) {
+    SERIF("宋体"),
+    SANS("黑体"),
+    MONO("等宽")
+}
+
+@Entity(tableName = "books")
+data class BookEntity(
+    @PrimaryKey val id: String,
+    val title: String,
+    val author: String,
+    val formatName: String,
+    val extension: String,
+    val uriString: String,
+    val fileSize: Long,
+    val addedAt: Long,
+    val lastReadAt: Long,
+    val progress: Int = 0,
+    val currentUnitIndex: Int = 0,
+    val totalUnits: Int = 1,
+    val isSample: Boolean = false,
+    val sampleKey: String? = null
+) {
+    val format: DocumentFormat
+        get() = runCatching { DocumentFormat.valueOf(formatName) }.getOrDefault(DocumentFormat.TXT)
+}
+
+@Entity(tableName = "annotations")
+data class AnnotationEntity(
+    @PrimaryKey val id: String,
+    val bookId: String,
+    val kind: String, // "bookmark", "highlight", "note"
+    val unitIndex: Int,
+    val unitLabel: String,
+    val quote: String,
+    val note: String? = null,
+    val colorKey: String = "amber",
+    val createdAt: Long
+)
+
+data class ReaderSettings(
+    val theme: ThemeMode = ThemeMode.DAY,
+    val fontFamily: ReaderFontFamily = ReaderFontFamily.SERIF,
+    val fontSizeSp: Float = 18f,
+    val lineHeightMultiplier: Float = 1.75f,
+    val ttsRate: Float = 1.0f,
+    val ttsPitch: Float = 1.0f,
+    val ttsSleepMinutes: Int = 0,
+    val ttsStopAfterChapter: Boolean = false
+)
+
+data class OutlineNode(
+    val title: String,
+    val level: Int,
+    val unitIndex: Int
+)
+
+data class DocumentSection(
+    val title: String,
+    val paragraphs: List<String>,
+    val plainText: String
+)
+
+data class SheetTable(
+    val name: String,
+    val headers: List<String>,
+    val rows: List<List<String>>
+)
+
+data class ParsedBookContent(
+    val format: DocumentFormat,
+    val title: String,
+    val author: String,
+    val outline: List<OutlineNode>,
+    val sections: List<DocumentSection> = emptyList(),
+    val sheets: List<SheetTable> = emptyList(),
+    val pdfPageCount: Int = 0,
+    val comicImagePaths: List<String> = emptyList(),
+    val codeLines: List<String> = emptyList(),
+    val plainChunks: List<Pair<String, String>> = emptyList(),
+    val pdfRendererLoader: (suspend (Int) -> Bitmap?)? = null,
+    val cleanup: () -> Unit = {}
+)
+
+data class TtsPlaybackState(
+    val isPlaying: Boolean = false,
+    val bookId: String = "",
+    val bookTitle: String = "",
+    val currentSentenceIndex: Int = 0,
+    val totalSentences: Int = 0,
+    val currentUnitIndex: Int = 0,
+    val currentUnitLabel: String = "",
+    val currentSentenceText: String = "",
+    val speechRate: Float = 1.0f,
+    val pitch: Float = 1.0f,
+    val sleepRemainingSeconds: Int = 0,
+    val stopAfterChapter: Boolean = false
+)

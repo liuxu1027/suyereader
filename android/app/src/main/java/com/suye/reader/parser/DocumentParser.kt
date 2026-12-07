@@ -1,0 +1,822 @@
+package com.suye.reader.parser
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.pdf.PdfRenderer
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.text.Html
+import android.util.Xml
+import com.suye.reader.model.BookEntity
+import com.suye.reader.model.DocumentFormat
+import com.suye.reader.model.DocumentSection
+import com.suye.reader.model.OutlineNode
+import com.suye.reader.model.ParsedBookContent
+import com.suye.reader.model.SheetTable
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import org.xmlpull.v1.XmlPullParser
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.charset.Charset
+import java.util.zip.ZipInputStream
+
+object DocumentParser {
+
+    fun defaultSamples(): List<BookEntity> {
+        val now = System.currentTimeMillis()
+        return listOf(
+            BookEntity(
+                id = "sample-arch-md",
+                title = "建筑与光的诗学：纸本随笔集",
+                author = "林微之 著",
+                formatName = DocumentFormat.MARKDOWN.name,
+                extension = "md",
+                uriString = "",
+                fileSize = 18420L,
+                addedAt = now - 86400000L * 3,
+                lastReadAt = now - 3600000L,
+                progress = 30,
+                currentUnitIndex = 0,
+                totalUnits = 3,
+                isSample = true,
+                sampleKey = "arch-md"
+            ),
+            BookEntity(
+                id = "sample-botanical-txt",
+                title = "银杏手札：四时草木读本",
+                author = "沈清秋 辑",
+                formatName = DocumentFormat.TXT.name,
+                extension = "txt",
+                uriString = "",
+                fileSize = 12650L,
+                addedAt = now - 86400000L * 2,
+                lastReadAt = now - 7200000L,
+                progress = 25,
+                currentUnitIndex = 0,
+                totalUnits = 4,
+                isSample = true,
+                sampleKey = "botanical-txt"
+            ),
+            BookEntity(
+                id = "sample-stats-csv",
+                title = "2026 年度馆藏统计表",
+                author = "文献整理处",
+                formatName = DocumentFormat.CSV.name,
+                extension = "csv",
+                uriString = "",
+                fileSize = 4280L,
+                addedAt = now - 86400000L,
+                lastReadAt = now - 14400000L,
+                progress = 100,
+                currentUnitIndex = 0,
+                totalUnits = 1,
+                isSample = true,
+                sampleKey = "stats-csv"
+            )
+        )
+    }
+
+    suspend fun parse(context: Context, book: BookEntity): ParsedBookContent =
+        withContext(Dispatchers.IO) {
+            if (book.isSample && book.sampleKey != null) {
+                return@withContext parseSample(book.sampleKey, book.title, book.author)
+            }
+
+            val uri = Uri.parse(book.uriString)
+            return@withContext when (book.format) {
+                DocumentFormat.PDF -> parsePdf(context, uri, book.title, book.author)
+                DocumentFormat.EPUB -> parseEpub(context, uri, book.title, book.author)
+                DocumentFormat.MOBI -> MobiParser.parse(context, uri, book.title, book.author, DocumentFormat.MOBI)
+                DocumentFormat.AZW3 -> MobiParser.parse(context, uri, book.title, book.author, DocumentFormat.AZW3)
+                DocumentFormat.DOCX -> parseDocx(context, uri, book.title, book.author)
+                DocumentFormat.XLSX -> parseXlsx(context, uri, book.title, book.author)
+                DocumentFormat.CSV -> parseCsv(context, uri, book.title, book.author, book.extension)
+                DocumentFormat.CBZ -> parseCbz(context, uri, book.title, book.author)
+                DocumentFormat.IMAGE -> parseSingleImage(context, uri, book.title, book.author)
+                DocumentFormat.MARKDOWN -> parseMarkdown(context, uri, book.title, book.author)
+                DocumentFormat.TXT -> parseTxt(context, uri, book.title, book.author)
+                DocumentFormat.HTML -> parseHtml(context, uri, book.title, book.author)
+                DocumentFormat.JSON -> parseJson(context, uri, book.title, book.author)
+                DocumentFormat.CODE -> parseCode(context, uri, book.title, book.author)
+            }
+        }
+
+    private fun readBytes(context: Context, uri: Uri): ByteArray {
+        return context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: throw IllegalStateException("无法读取该文件，请确认文件权限或重新导入。")
+    }
+
+    private fun decodeSmartText(bytes: ByteArray): String {
+        val utf8 = bytes.toString(Charsets.UTF_8)
+        val replacementCount = utf8.count { it == '\uFFFD' }
+        return if (replacementCount > 3) {
+            runCatching { bytes.toString(Charset.forName("GB18030")) }.getOrDefault(utf8)
+        } else {
+            utf8
+        }
+    }
+
+    private fun parsePdf(
+        context: Context,
+        uri: Uri,
+        title: String,
+        author: String
+    ): ParsedBookContent {
+        val tempFile = File(context.cacheDir, "pdf_${System.currentTimeMillis()}.pdf")
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(tempFile).use { output -> input.copyTo(output) }
+        } ?: throw IllegalStateException("无法打开 PDF 文件。")
+
+        val pfd = ParcelFileDescriptor.open(tempFile, ParcelFileDescriptor.MODE_READ_ONLY)
+        val renderer = PdfRenderer(pfd)
+        val pageCount = renderer.pageCount
+        val mutex = Mutex()
+
+        val outline = (0 until pageCount).map { idx ->
+            OutlineNode(title = "第 ${idx + 1} 页", level = 1, unitIndex = idx)
+        }
+
+        val loader: suspend (Int) -> Bitmap? = { pageIndex ->
+            withContext(Dispatchers.IO) {
+                mutex.withLock {
+                    if (pageIndex < 0 || pageIndex >= renderer.pageCount) return@withLock null
+                    renderer.openPage(pageIndex).use { page ->
+                        val scale = 2
+                        val width = (page.width * scale).coerceAtLeast(1)
+                        val height = (page.height * scale).coerceAtLeast(1)
+                        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                        Canvas(bitmap).drawColor(Color.WHITE)
+                        page.render(bitmap, null, null, PdfRenderer.PAGE_RENDER_MODE_FOR_DISPLAY)
+                        bitmap
+                    }
+                }
+            }
+        }
+
+        return ParsedBookContent(
+            format = DocumentFormat.PDF,
+            title = title,
+            author = author,
+            outline = outline,
+            pdfPageCount = pageCount,
+            plainChunks = (0 until pageCount).map { "第 ${it + 1} 页" to "PDF 第 ${it + 1} 页内容" },
+            pdfRendererLoader = loader,
+            cleanup = {
+                runCatching { renderer.close() }
+                runCatching { pfd.close() }
+                runCatching { tempFile.delete() }
+            }
+        )
+    }
+
+    private fun parseEpub(
+        context: Context,
+        uri: Uri,
+        fallbackTitle: String,
+        fallbackAuthor: String
+    ): ParsedBookContent {
+        val entries = mutableMapOf<String, ByteArray>()
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            ZipInputStream(stream).use { zip ->
+                var entry = zip.nextEntry
+                while (entry != null) {
+                    if (!entry.isDirectory) {
+                        entries[entry.name] = zip.readBytes()
+                    }
+                    entry = zip.nextEntry
+                }
+            }
+        }
+
+        val containerBytes = entries["META-INF/container.xml"]
+            ?: throw IllegalStateException("无效的 EPUB 文件：缺少 container.xml。")
+        val opfPath = parseContainerOpfPath(containerBytes) ?: "OEBPS/content.opf"
+        val opfBytes = entries[opfPath] ?: entries.entries.firstOrNull { it.key.endsWith(".opf") }?.value
+            ?: throw IllegalStateException("未找到 EPUB 清单文件。")
+
+        val manifest = mutableMapOf<String, String>()
+        val spine = mutableListOf<String>()
+        var parsedTitle = fallbackTitle
+        var parsedAuthor = fallbackAuthor
+
+        val parser = Xml.newPullParser()
+        parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true)
+        parser.setInput(ByteArrayInputStream(opfBytes), "UTF-8")
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            if (event == XmlPullParser.START_TAG) {
+                when (parser.name) {
+                    "title" -> parsedTitle = parser.nextText().trim().ifEmpty { parsedTitle }
+                    "creator" -> parsedAuthor = parser.nextText().trim().ifEmpty { parsedAuthor }
+                    "item" -> {
+                        val id = parser.getAttributeValue(null, "id")
+                        val href = parser.getAttributeValue(null, "href")
+                        if (id != null && href != null) {
+                            manifest[id] = resolveRelative(opfPath, href)
+                        }
+                    }
+                    "itemref" -> {
+                        val idref = parser.getAttributeValue(null, "idref")
+                        if (idref != null) spine.add(idref)
+                    }
+                }
+            }
+            event = parser.next()
+        }
+
+        val sections = mutableListOf<DocumentSection>()
+        spine.forEachIndexed { idx, idRef ->
+            val path = manifest[idRef] ?: return@forEachIndexed
+            val htmlBytes = entries[path] ?: return@forEachIndexed
+            val htmlText = decodeSmartText(htmlBytes)
+            val plain = Html.fromHtml(htmlText, Html.FROM_HTML_MODE_COMPACT).toString().trim()
+            if (plain.isEmpty()) return@forEachIndexed
+            val paragraphs = plain.split(Regex("\n+")).map { it.trim() }.filter { it.isNotEmpty() }
+            val heading = paragraphs.firstOrNull()?.take(36) ?: "第 ${sections.size + 1} 章"
+            sections.add(DocumentSection(title = heading, paragraphs = paragraphs, plainText = plain))
+        }
+
+        if (sections.isEmpty()) {
+            sections.add(DocumentSection(title = parsedTitle, paragraphs = listOf("未能提取章节正文。"), plainText = ""))
+        }
+
+        val outline = sections.mapIndexed { index, sec ->
+            OutlineNode(title = sec.title, level = 1, unitIndex = index)
+        }
+
+        return ParsedBookContent(
+            format = DocumentFormat.EPUB,
+            title = parsedTitle,
+            author = parsedAuthor,
+            outline = outline,
+            sections = sections,
+            plainChunks = sections.map { it.title to it.plainText }
+        )
+    }
+
+    private fun parseContainerOpfPath(bytes: ByteArray): String? {
+        val parser = Xml.newPullParser()
+        parser.setInput(ByteArrayInputStream(bytes), "UTF-8")
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            if (event == XmlPullParser.START_TAG && parser.name == "rootfile") {
+                return parser.getAttributeValue(null, "full-path")
+            }
+            event = parser.next()
+        }
+        return null
+    }
+
+    private fun resolveRelative(baseFile: String, relative: String): String {
+        val clean = relative.substringBefore("#")
+        val parent = baseFile.substringBeforeLast("/", "")
+        return if (parent.isEmpty()) clean else "$parent/$clean"
+    }
+
+    private fun parseDocx(
+        context: Context,
+        uri: Uri,
+        title: String,
+        author: String
+    ): ParsedBookContent {
+        var docXmlBytes: ByteArray? = null
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            ZipInputStream(stream).use { zip ->
+                var entry = zip.nextEntry
+                while (entry != null) {
+                    if (entry.name == "word/document.xml") {
+                        docXmlBytes = zip.readBytes()
+                        break
+                    }
+                    entry = zip.nextEntry
+                }
+            }
+        }
+        val xmlBytes = docXmlBytes ?: throw IllegalStateException("未找到 DOCX 正文内容 (word/document.xml)。")
+
+        val paragraphs = mutableListOf<String>()
+        val outline = mutableListOf<OutlineNode>()
+        val parser = Xml.newPullParser()
+        parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true)
+        parser.setInput(ByteArrayInputStream(xmlBytes), "UTF-8")
+
+        val currentPara = StringBuilder()
+        var currentStyle = ""
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            when (event) {
+                XmlPullParser.START_TAG -> {
+                    when (parser.name) {
+                        "p" -> {
+                            currentPara.clear()
+                            currentStyle = ""
+                        }
+                        "pStyle" -> {
+                            currentStyle = parser.getAttributeValue(null, "val") ?: ""
+                        }
+                        "t" -> {
+                            currentPara.append(parser.nextText())
+                        }
+                    }
+                }
+                XmlPullParser.END_TAG -> {
+                    if (parser.name == "p") {
+                        val line = currentPara.toString().trim()
+                        if (line.isNotEmpty()) {
+                            paragraphs.add(line)
+                            if (currentStyle.contains("Heading", ignoreCase = true) || currentStyle.startsWith("1") || currentStyle.startsWith("2")) {
+                                outline.add(OutlineNode(title = line, level = 1, unitIndex = 0))
+                            }
+                        }
+                    }
+                }
+            }
+            event = parser.next()
+        }
+
+        val fullText = paragraphs.joinToString("\n\n")
+        val section = DocumentSection(title = title, paragraphs = paragraphs, plainText = fullText)
+        return ParsedBookContent(
+            format = DocumentFormat.DOCX,
+            title = title,
+            author = author,
+            outline = outline.ifEmpty { listOf(OutlineNode(title, 1, 0)) },
+            sections = listOf(section),
+            plainChunks = listOf("正文" to fullText)
+        )
+    }
+
+    private fun parseXlsx(
+        context: Context,
+        uri: Uri,
+        title: String,
+        author: String
+    ): ParsedBookContent {
+        val entries = mutableMapOf<String, ByteArray>()
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            ZipInputStream(stream).use { zip ->
+                var entry = zip.nextEntry
+                while (entry != null) {
+                    if (!entry.isDirectory) entries[entry.name] = zip.readBytes()
+                    entry = zip.nextEntry
+                }
+            }
+        }
+
+        val sharedStrings = entries["xl/sharedStrings.xml"]?.let { parseSharedStrings(it) } ?: emptyList()
+        val sheetNames = entries["xl/workbook.xml"]?.let { parseWorkbookSheetNames(it) } ?: emptyList()
+        val sheetPaths = entries.keys
+            .filter { it.startsWith("xl/worksheets/sheet") && it.endsWith(".xml") }
+            .sorted()
+
+        val tables = sheetPaths.mapIndexed { idx, path ->
+            val rows = parseWorksheetRows(entries[path]!!, sharedStrings)
+            val headers = rows.firstOrNull() ?: emptyList()
+            val body = if (rows.size > 1) rows.drop(1) else emptyList()
+            val name = sheetNames.getOrElse(idx) { "工作表 ${idx + 1}" }
+            SheetTable(name = name, headers = headers, rows = body)
+        }
+
+        return ParsedBookContent(
+            format = DocumentFormat.XLSX,
+            title = title,
+            author = author,
+            outline = tables.mapIndexed { idx, t -> OutlineNode(t.name, 1, idx) },
+            sheets = tables,
+            plainChunks = tables.map { t ->
+                t.name to (listOf(t.headers.joinToString("，")) + t.rows.map { it.joinToString("，") }).joinToString("\n")
+            }
+        )
+    }
+
+    private fun parseSharedStrings(bytes: ByteArray): List<String> {
+        val list = mutableListOf<String>()
+        val parser = Xml.newPullParser()
+        parser.setInput(ByteArrayInputStream(bytes), "UTF-8")
+        val sb = StringBuilder()
+        var inSi = false
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            when (event) {
+                XmlPullParser.START_TAG -> {
+                    if (parser.name == "si") {
+                        inSi = true
+                        sb.clear()
+                    } else if (inSi && parser.name == "t") {
+                        sb.append(parser.nextText())
+                    }
+                }
+                XmlPullParser.END_TAG -> {
+                    if (parser.name == "si") {
+                        list.add(sb.toString())
+                        inSi = false
+                    }
+                }
+            }
+            event = parser.next()
+        }
+        return list
+    }
+
+    private fun parseWorkbookSheetNames(bytes: ByteArray): List<String> {
+        val names = mutableListOf<String>()
+        val parser = Xml.newPullParser()
+        parser.setInput(ByteArrayInputStream(bytes), "UTF-8")
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            if (event == XmlPullParser.START_TAG && parser.name == "sheet") {
+                val name = parser.getAttributeValue(null, "name")
+                if (name != null) names.add(name)
+            }
+            event = parser.next()
+        }
+        return names
+    }
+
+    private fun parseWorksheetRows(bytes: ByteArray, sharedStrings: List<String>): List<List<String>> {
+        val rows = mutableListOf<List<String>>()
+        val parser = Xml.newPullParser()
+        parser.setInput(ByteArrayInputStream(bytes), "UTF-8")
+        var currentRow = mutableListOf<String>()
+        var cellType: String? = null
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            when (event) {
+                XmlPullParser.START_TAG -> {
+                    when (parser.name) {
+                        "row" -> currentRow = mutableListOf()
+                        "c" -> cellType = parser.getAttributeValue(null, "t")
+                        "v" -> {
+                            val raw = parser.nextText()
+                            val value = if (cellType == "s") {
+                                val idx = raw.toIntOrNull() ?: -1
+                                sharedStrings.getOrElse(idx) { raw }
+                            } else {
+                                raw
+                            }
+                            currentRow.add(value)
+                        }
+                        "t" -> currentRow.add(parser.nextText())
+                    }
+                }
+                XmlPullParser.END_TAG -> {
+                    if (parser.name == "row" && currentRow.isNotEmpty()) {
+                        rows.add(currentRow)
+                    }
+                }
+            }
+            event = parser.next()
+        }
+        return rows
+    }
+
+    private fun parseCsv(
+        context: Context,
+        uri: Uri,
+        title: String,
+        author: String,
+        extension: String
+    ): ParsedBookContent {
+        val raw = decodeSmartText(readBytes(context, uri))
+        val delimiter = if (extension.equals("tsv", ignoreCase = true)) '\t' else ','
+        val table = parseCsvString(raw, delimiter)
+        return ParsedBookContent(
+            format = DocumentFormat.CSV,
+            title = title,
+            author = author,
+            outline = listOf(OutlineNode(table.name, 1, 0)),
+            sheets = listOf(table),
+            plainChunks = listOf(
+                table.name to (listOf(table.headers.joinToString("，")) + table.rows.map { it.joinToString("，") }).joinToString("\n")
+            )
+        )
+    }
+
+    private fun parseCsvString(raw: String, delimiter: Char): SheetTable {
+        val rows = mutableListOf<List<String>>()
+        var row = mutableListOf<String>()
+        val cell = StringBuilder()
+        var inQuotes = false
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            val next = if (i + 1 < raw.length) raw[i + 1] else '\u0000'
+            when {
+                ch == '"' -> {
+                    if (inQuotes && next == '"') {
+                        cell.append('"')
+                        i++
+                    } else {
+                        inQuotes = !inQuotes
+                    }
+                }
+                ch == delimiter && !inQuotes -> {
+                    row.add(cell.toString().trim())
+                    cell.clear()
+                }
+                (ch == '\n' || ch == '\r') && !inQuotes -> {
+                    if (ch == '\r' && next == '\n') i++
+                    row.add(cell.toString().trim())
+                    if (row.any { it.isNotEmpty() }) rows.add(row)
+                    row = mutableListOf()
+                    cell.clear()
+                }
+                else -> cell.append(ch)
+            }
+            i++
+        }
+        if (cell.isNotEmpty() || row.isNotEmpty()) {
+            row.add(cell.toString().trim())
+            if (row.any { it.isNotEmpty() }) rows.add(row)
+        }
+        val headers = rows.firstOrNull() ?: emptyList()
+        val body = if (rows.size > 1) rows.drop(1) else emptyList()
+        return SheetTable(name = "数据表", headers = headers, rows = body)
+    }
+
+    private fun parseCbz(
+        context: Context,
+        uri: Uri,
+        title: String,
+        author: String
+    ): ParsedBookContent {
+        val dir = File(context.cacheDir, "cbz_${System.currentTimeMillis()}")
+        dir.mkdirs()
+        val imageFiles = mutableListOf<File>()
+
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            ZipInputStream(stream).use { zip ->
+                var entry = zip.nextEntry
+                while (entry != null) {
+                    val name = entry.name
+                    if (!entry.isDirectory && !name.contains("__MACOSX") &&
+                        name.matches(Regex(".*\\.(png|jpe?g|webp|gif|bmp)$", RegexOption.IGNORE_CASE))
+                    ) {
+                        val outFile = File(dir, name.replace("/", "_"))
+                        FileOutputStream(outFile).use { out -> zip.copyTo(out) }
+                        imageFiles.add(outFile)
+                    }
+                    entry = zip.nextEntry
+                }
+            }
+        }
+
+        imageFiles.sortBy { it.name }
+        val paths = imageFiles.map { it.absolutePath }
+        return ParsedBookContent(
+            format = DocumentFormat.CBZ,
+            title = title,
+            author = author,
+            outline = paths.mapIndexed { idx, _ -> OutlineNode("第 ${idx + 1} 页", 1, idx) },
+            comicImagePaths = paths,
+            plainChunks = paths.mapIndexed { idx, _ -> "第 ${idx + 1} 页" to "漫画第 ${idx + 1} 页" },
+            cleanup = { runCatching { dir.deleteRecursively() } }
+        )
+    }
+
+    private fun parseSingleImage(
+        context: Context,
+        uri: Uri,
+        title: String,
+        author: String
+    ): ParsedBookContent {
+        val file = File(context.cacheDir, "img_${System.currentTimeMillis()}.jpg")
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(file).use { output -> input.copyTo(output) }
+        }
+        return ParsedBookContent(
+            format = DocumentFormat.IMAGE,
+            title = title,
+            author = author,
+            outline = listOf(OutlineNode(title, 1, 0)),
+            comicImagePaths = listOf(file.absolutePath),
+            plainChunks = listOf("图像" to title),
+            cleanup = { runCatching { file.delete() } }
+        )
+    }
+
+    private fun parseMarkdown(
+        context: Context,
+        uri: Uri,
+        title: String,
+        author: String
+    ): ParsedBookContent {
+        val raw = decodeSmartText(readBytes(context, uri))
+        return buildMarkdownContent(raw, title, author)
+    }
+
+    private fun buildMarkdownContent(raw: String, title: String, author: String): ParsedBookContent {
+        val lines = raw.replace("\r\n", "\n").split("\n")
+        val outline = mutableListOf<OutlineNode>()
+        val paragraphs = mutableListOf<String>()
+
+        for (line in lines) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith("#")) {
+                val level = trimmed.takeWhile { it == '#' }.length.coerceIn(1, 3)
+                val heading = trimmed.drop(level).trim()
+                if (heading.isNotEmpty()) {
+                    outline.add(OutlineNode(heading, level, 0))
+                    paragraphs.add("【$heading】")
+                }
+            } else if (trimmed.isNotEmpty()) {
+                val cleaned = trimmed
+                    .replace(Regex("[*_`>]"), "")
+                    .trim()
+                if (cleaned.isNotEmpty()) paragraphs.add(cleaned)
+            }
+        }
+        val plain = paragraphs.joinToString("\n\n")
+        return ParsedBookContent(
+            format = DocumentFormat.MARKDOWN,
+            title = title,
+            author = author,
+            outline = outline.ifEmpty { listOf(OutlineNode(title, 1, 0)) },
+            sections = listOf(DocumentSection(title = title, paragraphs = paragraphs, plainText = plain)),
+            plainChunks = listOf("全文" to plain)
+        )
+    }
+
+    private fun parseTxt(
+        context: Context,
+        uri: Uri,
+        title: String,
+        author: String
+    ): ParsedBookContent {
+        val raw = decodeSmartText(readBytes(context, uri))
+        return buildTxtContent(raw, title, author)
+    }
+
+    private fun buildTxtContent(raw: String, title: String, author: String): ParsedBookContent {
+        val chapterRegex = Regex("^\\s*(第[零一二三四五六七八九十百千万\\d]+[章节回卷集篇部].*|Chapter\\s+\\d+.*|序[章言]?|楔子|后记)\\s*$")
+        val lines = raw.replace("\r\n", "\n").split("\n")
+        val sections = mutableListOf<DocumentSection>()
+        var currentTitle = title
+        val currentParas = mutableListOf<String>()
+
+        for (line in lines) {
+            val t = line.trim()
+            if (chapterRegex.matches(t) && t.length <= 42) {
+                if (currentParas.isNotEmpty()) {
+                    sections.add(
+                        DocumentSection(
+                            title = currentTitle,
+                            paragraphs = currentParas.toList(),
+                            plainText = currentParas.joinToString("\n\n")
+                        )
+                    )
+                    currentParas.clear()
+                }
+                currentTitle = t
+            } else if (t.isNotEmpty()) {
+                currentParas.add(t)
+            }
+        }
+        if (currentParas.isNotEmpty() || sections.isEmpty()) {
+            sections.add(
+                DocumentSection(
+                    title = currentTitle,
+                    paragraphs = currentParas.toList(),
+                    plainText = currentParas.joinToString("\n\n")
+                )
+            )
+        }
+
+        return ParsedBookContent(
+            format = DocumentFormat.TXT,
+            title = title,
+            author = author,
+            outline = sections.mapIndexed { idx, s -> OutlineNode(s.title, 1, idx) },
+            sections = sections,
+            plainChunks = sections.map { it.title to "${it.title}\n${it.plainText}" }
+        )
+    }
+
+    private fun parseHtml(
+        context: Context,
+        uri: Uri,
+        title: String,
+        author: String
+    ): ParsedBookContent {
+        val raw = decodeSmartText(readBytes(context, uri))
+        val plain = Html.fromHtml(raw, Html.FROM_HTML_MODE_COMPACT).toString().trim()
+        val paras = plain.split(Regex("\n+")).map { it.trim() }.filter { it.isNotEmpty() }
+        return ParsedBookContent(
+            format = DocumentFormat.HTML,
+            title = title,
+            author = author,
+            outline = listOf(OutlineNode(title, 1, 0)),
+            sections = listOf(DocumentSection(title, paras, plain)),
+            plainChunks = listOf("网页正文" to plain)
+        )
+    }
+
+    private fun parseJson(
+        context: Context,
+        uri: Uri,
+        title: String,
+        author: String
+    ): ParsedBookContent {
+        val raw = decodeSmartText(readBytes(context, uri)).trim()
+        val pretty = runCatching {
+            when {
+                raw.startsWith("{") -> JSONObject(raw).toString(2)
+                raw.startsWith("[") -> JSONArray(raw).toString(2)
+                else -> raw
+            }
+        }.getOrDefault(raw)
+        val lines = pretty.split("\n")
+        return ParsedBookContent(
+            format = DocumentFormat.JSON,
+            title = title,
+            author = author,
+            outline = listOf(OutlineNode("JSON 结构", 1, 0)),
+            codeLines = lines,
+            plainChunks = listOf("JSON" to pretty)
+        )
+    }
+
+    private fun parseCode(
+        context: Context,
+        uri: Uri,
+        title: String,
+        author: String
+    ): ParsedBookContent {
+        val raw = decodeSmartText(readBytes(context, uri))
+        val lines = raw.replace("\r\n", "\n").split("\n")
+        return ParsedBookContent(
+            format = DocumentFormat.CODE,
+            title = title,
+            author = author,
+            outline = listOf(OutlineNode(title, 1, 0)),
+            codeLines = lines,
+            plainChunks = listOf("源码" to raw)
+        )
+    }
+
+    private fun parseSample(key: String, title: String, author: String): ParsedBookContent {
+        return when (key) {
+            "arch-md" -> buildMarkdownContent(
+                """
+                # 建筑与光的诗学：纸本随笔集
+
+                > 光不是照亮物体的附属物，而是勾勒体量边界、赋予空间以时间维度的无形材料。
+
+                ## 一、 黎明中的拱券与阴影
+                当我们步入一座由暖色石灰岩砌筑的回廊，清晨第一缕斜射光掠过券顶的倒角，地面上便浮现出与建筑本身同样严密的几何秩序。真正的阅读空间亦复如是：空白页边距并非浪费，而是让目光得以喘息的庭院。
+
+                ## 二、 材质的触感与阅读耐力
+                手工纸张表面细微的纤维起伏，使光线产生柔和的漫反射。在移动端高分屏上模拟这种温润质感，核心在于抑制纯黑与纯白之间的生硬对撞，改用深炭墨色配以微暖米白纸底。
+
+                ## 三、 听觉维度的延展
+                在通勤途中或闭目养神时，借助原生 TextToSpeech 与后台锁屏媒体控制，可将书页逐句朗读出来，支持语速、音调调节与定时停止。
+                """.trimIndent(),
+                title,
+                author
+            )
+            "botanical-txt" -> buildTxtContent(
+                """
+                第一章 春霖与新芽
+                清明过后，连日细雨润透了庭前青石。老银杏树的枝梢悄然抽出淡黄绿色的小叶，折扇般的轮廓在微风里轻轻舒展。
+
+                第二章 盛夏竹影
+                入伏之后，日影正午时分几乎垂直落下。午后最宜在羊皮纸色底的书卷前静坐半晌，泡一盏清茶，听窗外蝉鸣。
+
+                第三章 秋霜染金
+                十月下旬，北风微凉，银杏叶自边缘开始转作澄明金黄。此刻开启语音朗读，设定三十分钟后自动停止，别有一番静气。
+
+                第四章 冬夜炉火
+                大雪节气一过，案头切换至深邃夜读主题，暖灰色的文字安静浮现于炭黑纸面之上。
+                """.trimIndent(),
+                title,
+                author
+            )
+            else -> {
+                val csv = """
+                    编号,书目名称,格式分类,当前进度,所属专题
+                    CAT-01,建筑与光的诗学,Markdown,30%,空间与排版
+                    CAT-02,银杏手札,TXT 纯文本,25%,古典随笔
+                    CAT-03,近代字体排印史论,EPUB 电子书,78%,出版史料
+                    CAT-04,数字文献保存规范,PDF 版式文档,45%,工程标准
+                """.trimIndent()
+                val table = parseCsvString(csv, ',')
+                ParsedBookContent(
+                    format = DocumentFormat.CSV,
+                    title = title,
+                    author = author,
+                    outline = listOf(OutlineNode(table.name, 1, 0)),
+                    sheets = listOf(table),
+                    plainChunks = listOf(table.name to csv)
+                )
+            }
+        }
+    }
+}

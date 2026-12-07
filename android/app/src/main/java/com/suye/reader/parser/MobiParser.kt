@@ -1,0 +1,340 @@
+package com.suye.reader.parser
+
+import android.content.Context
+import android.net.Uri
+import android.text.Html
+import com.suye.reader.model.DocumentFormat
+import com.suye.reader.model.DocumentSection
+import com.suye.reader.model.OutlineNode
+import com.suye.reader.model.ParsedBookContent
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.Charset
+
+object MobiParser {
+
+    private class HuffCdicDecoder(huffRecord: ByteArray, cdicRecords: List<ByteArray>) {
+        private val dict1 = IntArray(256)
+        private val mincode = LongArray(33)
+        private val maxcode = LongArray(33)
+        private val dictEntries = mutableListOf<Pair<ByteArray, Boolean>>()
+        private val cache = mutableMapOf<Int, ByteArray>()
+
+        init {
+            val magic = String(huffRecord.copyOfRange(0, 4), Charsets.US_ASCII)
+            if (magic != "HUFF") throw IllegalStateException("无效的 HUFF 压缩表头。")
+            val buf = ByteBuffer.wrap(huffRecord).order(ByteOrder.BIG_ENDIAN)
+            val offset1 = buf.getInt(8)
+            val offset2 = buf.getInt(12)
+
+            for (i in 0 until 256) {
+                dict1[i] = buf.getInt(offset1 + i * 4)
+            }
+            for (i in 1..32) {
+                val idx = (i - 1) * 2
+                val minRaw = buf.getInt(offset2 + idx * 4).toLong() and 0xFFFFFFFFL
+                val maxRaw = buf.getInt(offset2 + (idx + 1) * 4).toLong() and 0xFFFFFFFFL
+                val shift = 32 - i
+                mincode[i] = minRaw shl shift
+                maxcode[i] = ((maxRaw + 1L) shl shift) - 1L
+            }
+
+            for (rec in cdicRecords) {
+                if (rec.size < 16) continue
+                val cMagic = String(rec.copyOfRange(0, 4), Charsets.US_ASCII)
+                if (cMagic != "CDIC") continue
+                val cBuf = ByteBuffer.wrap(rec).order(ByteOrder.BIG_ENDIAN)
+                val numEntries = cBuf.getInt(8)
+                val codeBits = cBuf.getInt(12)
+                val count = minOf(numEntries - dictEntries.size, 1 shl codeBits)
+                for (i in 0 until count) {
+                    val entryOffset = cBuf.getShort(16 + i * 2).toInt() and 0xFFFF
+                    val absOffset = 16 + entryOffset
+                    if (absOffset + 2 > rec.size) break
+                    val blen = cBuf.getShort(absOffset).toInt() and 0xFFFF
+                    val len = blen and 0x7FFF
+                    val flag = (blen and 0x8000) != 0
+                    val end = minOf(rec.size, absOffset + 2 + len)
+                    dictEntries.add(rec.copyOfRange(absOffset + 2, end) to flag)
+                }
+            }
+        }
+
+        private fun getEntry(index: Int, depth: Int = 0): ByteArray {
+            cache[index]?.let { return it }
+            val entry = dictEntries.getOrNull(index) ?: return ByteArray(0)
+            if (entry.second || depth > 16) {
+                cache[index] = entry.first
+                return entry.first
+            }
+            val decoded = unpack(entry.first, depth + 1)
+            cache[index] = decoded
+            return decoded
+        }
+
+        fun unpack(data: ByteArray, depth: Int = 0): ByteArray {
+            val out = mutableListOf<Byte>()
+            var bitsLeft = data.size * 8
+            var pos = 0
+            var bitBuf = 0L
+            var bufBits = 0
+
+            fun peek32(): Long {
+                while (bufBits < 32 && pos < data.size) {
+                    bitBuf = (bitBuf shl 8) or (data[pos++].toLong() and 0xFFL)
+                    bufBits += 8
+                }
+                return if (bufBits >= 32) {
+                    (bitBuf ushr (bufBits - 32)) and 0xFFFFFFFFL
+                } else {
+                    (bitBuf shl (32 - bufBits)) and 0xFFFFFFFFL
+                }
+            }
+
+            while (bitsLeft > 0) {
+                val dw = peek32()
+                val top = (dw ushr 24).toInt() and 0xFF
+                val v = dict1[top]
+                var codelen = v and 0x1F
+                val term = (v and 0x80) != 0
+                val maxVal: Long
+
+                if (term) {
+                    if (codelen == 0) break
+                    maxVal = (v.toLong() ushr 8) and 0xFFFFFFL
+                } else {
+                    codelen = maxOf(1, codelen)
+                    while (codelen < 32 && dw < mincode[codelen]) {
+                        codelen++
+                    }
+                    maxVal = maxcode[codelen]
+                }
+
+                if (codelen <= 0 || codelen > bitsLeft) break
+                val r = ((maxVal - dw) ushr (32 - codelen)).toInt()
+                bufBits -= codelen
+                bitsLeft -= codelen
+                val mask = if (bufBits > 0) (1L shl bufBits) - 1L else 0L
+                bitBuf = bitBuf and mask
+
+                val piece = getEntry(r, depth)
+                for (b in piece) out.add(b)
+            }
+            return out.toByteArray()
+        }
+    }
+
+    private fun decompressPalmDoc(data: ByteArray): ByteArray {
+        val out = ArrayList<Byte>(data.size * 2)
+        var i = 0
+        while (i < data.size) {
+            val b = data[i++].toInt() and 0xFF
+            when {
+                b == 0 -> out.add(0)
+                b <= 8 -> {
+                    for (j in 0 until b) {
+                        if (i >= data.size) break
+                        out.add(data[i++])
+                    }
+                }
+                b <= 0x7F -> out.add(b.toByte())
+                b <= 0xBF -> {
+                    if (i >= data.size) break
+                    val b2 = data[i++].toInt() and 0xFF
+                    val combined = (b shl 8) or b2
+                    val distance = (combined ushr 3) and 0x7FF
+                    val length = (combined and 0x07) + 3
+                    val start = out.size - distance
+                    for (j in 0 until length) {
+                        val idx = start + j
+                        out.add(if (idx in 0 until out.size) out[idx] else 0x20)
+                    }
+                }
+                else -> {
+                    out.add(0x20)
+                    out.add((b xor 0x80).toByte())
+                }
+            }
+        }
+        return out.toByteArray()
+    }
+
+    private fun stripTrailingBytes(record: ByteArray, extraFlags: Int): ByteArray {
+        if (extraFlags == 0) return record
+        var end = record.size
+        for (bit in 15 downTo 1) {
+            if ((extraFlags and (1 shl bit)) != 0 && end > 0) {
+                var size = 0
+                var shift = 0
+                var pos = end - 1
+                while (pos >= 0 && shift < 28) {
+                    val b = record[pos--].toInt() and 0xFF
+                    size = size or ((b and 0x7F) shl shift)
+                    shift += 7
+                    if ((b and 0x80) != 0) break
+                }
+                if (size in 1..end) end -= size
+            }
+        }
+        if ((extraFlags and 1) != 0 && end > 0) {
+            val mb = (record[end - 1].toInt() and 0x03) + 1
+            if (mb <= end) end -= mb
+        }
+        return record.copyOfRange(0, end)
+    }
+
+    private data class HeaderInfo(
+        val headerIndex: Int,
+        val compression: Int,
+        val textRecordCount: Int,
+        val charset: Charset,
+        val title: String,
+        val author: String,
+        val huffOffset: Int,
+        val huffCount: Int,
+        val extraFlags: Int,
+        val kf8Boundary: Int
+    )
+
+    fun parse(
+        context: Context,
+        uri: Uri,
+        fallbackTitle: String,
+        fallbackAuthor: String,
+        targetFormat: DocumentFormat
+    ): ParsedBookContent {
+        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: throw IllegalStateException("无法读取 MOBI / AZW3 文件。")
+        if (bytes.size < 86) throw IllegalStateException("文件过小，不是有效的电子书。")
+
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
+        val numRecords = buf.getShort(76).toInt() and 0xFFFF
+        val offsets = IntArray(numRecords) { i -> buf.getInt(78 + i * 8) }
+        val records = Array(numRecords) { i ->
+            val start = offsets[i]
+            val end = if (i + 1 < numRecords) offsets[i + 1] else bytes.size
+            if (start >= bytes.size || end < start) ByteArray(0)
+            else bytes.copyOfRange(start, minOf(end, bytes.size))
+        }
+
+        fun parseHeaderAt(idx: Int): HeaderInfo {
+            val rec0 = records[idx]
+            val rBuf = ByteBuffer.wrap(rec0).order(ByteOrder.BIG_ENDIAN)
+            val compression = rBuf.getShort(0).toInt() and 0xFFFF
+            val textCount = rBuf.getShort(8).toInt() and 0xFFFF
+            val encryption = rBuf.getShort(12).toInt() and 0xFFFF
+            if (encryption != 0) {
+                throw IllegalStateException("该文件受 Kindle DRM 加密保护，仅支持无 DRM 的 MOBI / AZW3。")
+            }
+            val hasMobi = rec0.size >= 24 && String(rec0.copyOfRange(16, 20), Charsets.US_ASCII) == "MOBI"
+            val mobiLen = if (hasMobi) rBuf.getInt(20) else 0
+            val encCode = if (hasMobi && rec0.size >= 32) rBuf.getInt(28) else 65001
+            val charset = if (encCode == 1252) Charset.forName("windows-1252") else Charsets.UTF_8
+
+            var title = fallbackTitle
+            var author = fallbackAuthor
+            val huffOffset = if (hasMobi && rec0.size >= 116) rBuf.getInt(112) else 0
+            val huffCount = if (hasMobi && rec0.size >= 120) rBuf.getInt(116) else 0
+            val exthFlags = if (hasMobi && rec0.size >= 132) rBuf.getInt(128) else 0
+            val extraFlags = if (hasMobi && mobiLen >= 228 && rec0.size >= 244) rBuf.getShort(242).toInt() and 0xFFFF else 0
+
+            if (hasMobi && rec0.size >= 92) {
+                val fnOff = rBuf.getInt(84)
+                val fnLen = rBuf.getInt(88)
+                if (fnOff > 0 && fnLen > 0 && fnOff + fnLen <= rec0.size) {
+                    val t = String(rec0.copyOfRange(fnOff, fnOff + fnLen), charset).trim()
+                    if (t.isNotEmpty()) title = t
+                }
+            }
+
+            var kf8Boundary = 0
+            if (hasMobi && (exthFlags and 0x40) != 0) {
+                val exthStart = 16 + mobiLen
+                if (exthStart + 12 <= rec0.size &&
+                    String(rec0.copyOfRange(exthStart, exthStart + 4), Charsets.US_ASCII) == "EXTH"
+                ) {
+                    val count = rBuf.getInt(exthStart + 8)
+                    var cursor = exthStart + 12
+                    for (i in 0 until count) {
+                        if (cursor + 8 > rec0.size) break
+                        val type = rBuf.getInt(cursor)
+                        val len = rBuf.getInt(cursor + 4)
+                        if (len < 8 || cursor + len > rec0.size) break
+                        val payload = rec0.copyOfRange(cursor + 8, cursor + len)
+                        when (type) {
+                            100 -> String(payload, charset).trim().takeIf { it.isNotEmpty() }?.let { author = it }
+                            503 -> String(payload, charset).trim().takeIf { it.isNotEmpty() }?.let { title = it }
+                            121 -> if (payload.size >= 4) {
+                                kf8Boundary = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN).getInt(0)
+                            }
+                        }
+                        cursor += len
+                    }
+                }
+            }
+
+            return HeaderInfo(idx, compression, textCount, charset, title, author, huffOffset, huffCount, extraFlags, kf8Boundary)
+        }
+
+        var header = parseHeaderAt(0)
+        if (header.kf8Boundary in 1 until records.size &&
+            records[header.kf8Boundary].size >= 32 &&
+            String(records[header.kf8Boundary].copyOfRange(16, 20), Charsets.US_ASCII) == "MOBI"
+        ) {
+            runCatching { parseHeaderAt(header.kf8Boundary) }.getOrNull()?.let { kf8 ->
+                if (kf8.textRecordCount > 0) header = kf8
+            }
+        }
+
+        val huffDecoder = if (header.compression == 17480) {
+            val huffRec = records.getOrNull(header.huffOffset) ?: throw IllegalStateException("缺少 HUFF 表。")
+            val cdics = (1 until header.huffCount).mapNotNull { records.getOrNull(header.huffOffset + it) }
+            HuffCdicDecoder(huffRec, cdics)
+        } else null
+
+        val allBytes = mutableListOf<Byte>()
+        val startRec = header.headerIndex + 1
+        val endRec = minOf(records.size, startRec + header.textRecordCount)
+        for (i in startRec until endRec) {
+            val cleaned = stripTrailingBytes(records[i], header.extraFlags)
+            val unpacked = when (header.compression) {
+                1 -> cleaned
+                2 -> decompressPalmDoc(cleaned)
+                17480 -> huffDecoder!!.unpack(cleaned)
+                else -> throw IllegalStateException("不支持的压缩格式 (${header.compression})。")
+            }
+            for (b in unpacked) allBytes.add(b)
+        }
+
+        val rawHtml = String(allBytes.toByteArray(), header.charset)
+        val rawParts = rawHtml.split(Regex("<mbp:pagebreak\\s*/?>", RegexOption.IGNORE_CASE))
+            .filter { it.isNotBlank() }
+            .ifEmpty { listOf(rawHtml) }
+
+        val sections = mutableListOf<DocumentSection>()
+        for (part in rawParts) {
+            val plain = Html.fromHtml(part, Html.FROM_HTML_MODE_COMPACT).toString().trim()
+            if (plain.isEmpty()) continue
+            val paras = plain.split(Regex("\n+")).map { it.trim() }.filter { it.isNotEmpty() }
+            val secTitle = paras.firstOrNull()?.take(36) ?: "第 ${sections.size + 1} 节"
+            sections.add(DocumentSection(title = secTitle, paragraphs = paras, plainText = plain))
+        }
+
+        if (sections.isEmpty()) {
+            sections.add(DocumentSection(title = header.title, paragraphs = listOf("未解析到正文文本。"), plainText = ""))
+        }
+
+        val outline = sections.mapIndexed { index, sec ->
+            OutlineNode(title = sec.title, level = 1, unitIndex = index)
+        }
+
+        return ParsedBookContent(
+            format = targetFormat,
+            title = header.title,
+            author = header.author,
+            outline = outline,
+            sections = sections,
+            plainChunks = sections.map { it.title to it.plainText }
+        )
+    }
+}
