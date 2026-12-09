@@ -145,6 +145,7 @@ data class ReaderSettings(
     val comicViewMode: ComicViewMode = ComicViewMode.SINGLE,
     val volumeKeyTurnPage: Boolean = true,
     val keepScreenOn: Boolean = false,
+    val brightness: Float = 1f,
     val ttsRate: Float = 1.0f,
     val ttsPitch: Float = 1.0f,
     val ttsSleepMinutes: Int = 0,
