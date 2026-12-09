@@ -194,9 +194,16 @@
 .reader-prose img {
   max-width: 100%;
   height: auto;
-  border-radius: 0.375rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--paper-border);
+  background-color: var(--paper-surface);
   margin: 1.25em auto;
   display: block;
+  cursor: zoom-in;
+}
+
+[data-theme="night"] .reader-prose img {
+  filter: brightness(0.9);
 }
 
 .reader-prose ul,

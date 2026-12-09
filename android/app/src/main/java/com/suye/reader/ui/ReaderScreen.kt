@@ -2,6 +2,7 @@ package com.suye.reader.ui
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -12,6 +13,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
@@ -260,7 +262,9 @@ fun ReaderScreen(
 
     var noteComposer by remember { mutableStateOf<NoteComposerState?>(null) }
     var activeSelectionPayload by remember { mutableStateOf<SelectionToolbarPayload?>(null) }
+    var previewImagePath by remember { mutableStateOf<String?>(null) }
     var readerViewportWidthPx by remember { mutableIntStateOf(1080) }
+    var readerViewportHeightPx by remember { mutableIntStateOf(1920) }
 
     // Edge-swipe reading adjustments: left edge = brightness, right edge = font size.
     // Kept in step with the latest settings so drag callbacks never use a stale copy.
@@ -271,7 +275,7 @@ fun ReaderScreen(
     // Gestures stay off while any sheet / composer / selection toolbar is open, so a
     // vertical drag there never leaks into a brightness or font-size change.
     val edgeGesturesEnabled =
-        !showTypographySheet && !showTocSheet && noteComposer == null && activeSelectionPayload == null
+        previewImagePath == null && !showTypographySheet && !showTocSheet && noteComposer == null && activeSelectionPayload == null
     val screenHeight = LocalConfiguration.current.screenHeightDp.dp
 
     val customToolbar = remember {
@@ -328,19 +332,36 @@ fun ReaderScreen(
         }
     }
 
-    fun triggerEdgeTap(globalX: Float) {
+    BackHandler(enabled = true) {
+        when {
+            previewImagePath != null -> previewImagePath = null
+            noteComposer != null -> noteComposer = null
+            activeSelectionPayload != null -> customToolbar.hide()
+            showTypographySheet -> showTypographySheet = false
+            showTocSheet -> showTocSheet = false
+            showTtsBar -> showTtsBar = false
+            showBars -> showBars = false
+            else -> onBack()
+        }
+    }
+
+    fun triggerEdgeTap(globalX: Float, globalY: Float) {
         if (activeSelectionPayload != null) {
             customToolbar.hide()
             return
         }
         val width = readerViewportWidthPx.toFloat().coerceAtLeast(1f)
-        val ratio = globalX / width
+        val height = readerViewportHeightPx.toFloat().coerceAtLeast(1f)
+        val rx = (globalX / width).coerceIn(0f, 1f)
+        val ry = (globalY / height).coerceIn(0f, 1f)
+        val isPrevZone = rx < 0.22f || (ry >= 0.55f && rx < 0.44f)
+        val isNextZone = rx > 0.78f || (ry >= 0.55f && rx > 0.56f)
         when {
-            ratio < 0.22f -> {
+            isPrevZone -> {
                 pendingPageTurnStep = -1
                 pageTurnNonce++
             }
-            ratio > 0.78f -> {
+            isNextZone -> {
                 pendingPageTurnStep = 1
                 pageTurnNonce++
             }
@@ -366,7 +387,10 @@ fun ReaderScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .background(paper.background)
-                .onSizeChanged { readerViewportWidthPx = it.width }
+                .onSizeChanged {
+                    readerViewportWidthPx = it.width
+                    readerViewportHeightPx = it.height
+                }
         ) {
             // Main Reading Canvas (full-bleed paper, respects status/nav bars cleanly)
             CompositionLocalProvider(LocalTextToolbar provides customToolbar) {
@@ -385,7 +409,7 @@ fun ReaderScreen(
                                 pageTurnNonce = pageTurnNonce,
                                 pendingStep = pendingPageTurnStep,
                                 onUnitChanged = { currentUnitIndex = it },
-                                onTapZone = { globalX -> triggerEdgeTap(globalX) }
+                                onTapZone = { gx, gy -> triggerEdgeTap(gx, gy) }
                             )
                         }
 
@@ -398,7 +422,7 @@ fun ReaderScreen(
                                 pageTurnNonce = pageTurnNonce,
                                 pendingStep = pendingPageTurnStep,
                                 onUnitChanged = { currentUnitIndex = it },
-                                onTapZone = { globalX -> triggerEdgeTap(globalX) }
+                                onTapZone = { gx, gy -> triggerEdgeTap(gx, gy) }
                             )
                         }
 
@@ -431,7 +455,8 @@ fun ReaderScreen(
                                 pendingStep = pendingPageTurnStep,
                                 onUnitChanged = { currentUnitIndex = it },
                                 onVisibleAnchorChanged = { visibleTtsAnchor = it },
-                                onTapZone = { globalX -> triggerEdgeTap(globalX) },
+                                onTapZone = { gx, gy -> triggerEdgeTap(gx, gy) },
+                                onImageClick = { path -> previewImagePath = path },
                                 onParagraphQuickNote = { unitIdx, quote ->
                                     noteComposer = NoteComposerState(
                                         existingId = null,
@@ -865,6 +890,13 @@ fun ReaderScreen(
                         }
                     }
                 }
+            }
+
+            previewImagePath?.let { imgPath ->
+                ImagePreviewOverlay(
+                    imagePath = imgPath,
+                    onClose = { previewImagePath = null }
+                )
             }
         }
     }
@@ -1508,7 +1540,8 @@ private fun ProseReaderCanvas(
     pendingStep: Int,
     onUnitChanged: (Int) -> Unit,
     onVisibleAnchorChanged: (VisibleTtsAnchor) -> Unit,
-    onTapZone: (globalX: Float) -> Unit,
+    onTapZone: (globalX: Float, globalY: Float) -> Unit,
+    onImageClick: (String) -> Unit,
     onParagraphQuickNote: (unitIndex: Int, quote: String) -> Unit,
     onEditExistingAnnotation: (AnnotationEntity) -> Unit
 ) {
@@ -1647,15 +1680,17 @@ private fun ProseReaderCanvas(
 
             HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { pageIdx ->
                 val slice = pages.getOrNull(pageIdx) ?: return@HorizontalPager
-                var containerRootX by remember { mutableFloatStateOf(0f) }
+                var containerRootPos by remember { mutableStateOf(Offset.Zero) }
 
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .onGloballyPositioned { containerRootX = it.positionInRoot().x }
+                        .onGloballyPositioned { containerRootPos = it.positionInRoot() }
                         .pointerInput(pageIdx) {
                             detectTapGestures(
-                                onTap = { offset -> onTapZone(containerRootX + offset.x) }
+                                onTap = { offset ->
+                                    onTapZone(containerRootPos.x + offset.x, containerRootPos.y + offset.y)
+                                }
                             )
                         }
                         .padding(horizontal = settings.marginPreset.horizontalDp.dp, vertical = 12.dp)
@@ -1694,7 +1729,8 @@ private fun ProseReaderCanvas(
                                     letterSpacing = letterSpacing,
                                     ttsState = ttsState,
                                     paper = paper,
-                                    onTap = { gx -> onTapZone(gx) },
+                                    onTap = { gx, gy -> onTapZone(gx, gy) },
+                                    onImageClick = onImageClick,
                                     onDoubleTap = { onParagraphQuickNote(slice.sectionIndex, block.text) },
                                     onEditAnnotation = onEditExistingAnnotation
                                 )
@@ -1805,20 +1841,28 @@ private fun ProseReaderCanvas(
 
         LaunchedEffect(pageTurnNonce) {
             if (pageTurnNonce > 0 && pendingStep != 0) {
-                val target = (listState.firstVisibleItemIndex + pendingStep * 3).coerceAtLeast(0)
-                listState.animateScrollToItem(target)
+                if (pendingStep > 0 && !listState.canScrollForward && currentUnitIndex < content.sections.lastIndex) {
+                    onUnitChanged(currentUnitIndex + 1)
+                } else if (pendingStep < 0 && !listState.canScrollBackward && currentUnitIndex > 0) {
+                    onUnitChanged(currentUnitIndex - 1)
+                } else {
+                    val stepPx = (listState.layoutInfo.viewportEndOffset.takeIf { it > 0 }?.toFloat() ?: 1200f) * 0.82f
+                    listState.animateScrollBy(pendingStep * stepPx)
+                }
             }
         }
 
-        var containerRootX by remember { mutableFloatStateOf(0f) }
+        var containerRootPos by remember { mutableStateOf(Offset.Zero) }
 
         SelectionContainer(
             modifier = Modifier
                 .fillMaxSize()
-                .onGloballyPositioned { containerRootX = it.positionInRoot().x }
+                .onGloballyPositioned { containerRootPos = it.positionInRoot() }
                 .pointerInput(currentUnitIndex) {
                     detectTapGestures(
-                        onTap = { offset -> onTapZone(containerRootX + offset.x) }
+                        onTap = { offset ->
+                            onTapZone(containerRootPos.x + offset.x, containerRootPos.y + offset.y)
+                        }
                     )
                 }
         ) {
@@ -1857,7 +1901,8 @@ private fun ProseReaderCanvas(
                             letterSpacing = letterSpacing,
                             ttsState = ttsState,
                             paper = paper,
-                            onTap = { gx -> onTapZone(gx) },
+                            onTap = { gx, gy -> onTapZone(gx, gy) },
+                            onImageClick = onImageClick,
                             onDoubleTap = { onParagraphQuickNote(currentUnitIndex, block.text) },
                             onEditAnnotation = onEditExistingAnnotation
                         )
@@ -1917,10 +1962,78 @@ private fun DocumentBlockItem(
     letterSpacing: androidx.compose.ui.unit.TextUnit,
     ttsState: TtsPlaybackState,
     paper: PaperColors,
-    onTap: (globalX: Float) -> Unit,
+    onTap: (globalX: Float, globalY: Float) -> Unit,
+    onImageClick: (String) -> Unit,
     onDoubleTap: () -> Unit,
     onEditAnnotation: (AnnotationEntity) -> Unit
 ) {
+    if (block.kind == BlockKind.IMAGE) {
+        val imgPath = block.imagePath
+        var bitmap by remember(imgPath) { mutableStateOf<Bitmap?>(null) }
+        LaunchedEffect(imgPath) {
+            if (!imgPath.isNullOrBlank()) {
+                bitmap = withContext(Dispatchers.IO) {
+                    decodeSampledBitmap(imgPath, 1440, 1440)
+                }
+            }
+        }
+        val imgMaxHeight = if (settings.pageLayout == PageLayoutMode.PAGINATED) 280.dp else 440.dp
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = paper.surface,
+                border = BorderStroke(1.dp, paper.border),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = bitmap != null && !imgPath.isNullOrBlank()) {
+                        if (!imgPath.isNullOrBlank()) onImageClick(imgPath)
+                    }
+            ) {
+                val bmp = bitmap
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = block.text.ifBlank { "书籍插图" },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 100.dp, max = imgMaxHeight)
+                            .graphicsLayer {
+                                alpha = if (settings.theme == ThemeMode.NIGHT) 0.88f else 1f
+                            },
+                        contentScale = ContentScale.Fit
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(150.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = block.text.ifBlank { "插图加载中..." },
+                            fontSize = 12.sp,
+                            color = paper.muted
+                        )
+                    }
+                }
+            }
+            if (block.text.isNotBlank() && block.text != "插图") {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = block.text,
+                    fontSize = 12.sp,
+                    color = paper.muted
+                )
+            }
+        }
+        return
+    }
+
     val displayText = if (settings.firstLineIndent && block.kind == BlockKind.BODY) {
         "　　${block.text}"
     } else {
@@ -1976,16 +2089,18 @@ private fun DocumentBlockItem(
         }
     }
 
-    var blockRootX by remember { mutableFloatStateOf(0f) }
+    var blockRootPos by remember { mutableStateOf(Offset.Zero) }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .onGloballyPositioned { blockRootX = it.positionInRoot().x }
+            .onGloballyPositioned { blockRootPos = it.positionInRoot() }
             .pointerInput(sectionIndex, block.text) {
                 detectTapGestures(
                     onDoubleTap = { onDoubleTap() },
-                    onTap = { localOffset -> onTap(blockRootX + localOffset.x) }
+                    onTap = { localOffset ->
+                        onTap(blockRootPos.x + localOffset.x, blockRootPos.y + localOffset.y)
+                    }
                 )
             }
     ) {
@@ -2057,7 +2172,7 @@ private fun DocumentBlockItem(
                     )
                 }
             }
-            BlockKind.BODY -> {
+            BlockKind.BODY, BlockKind.IMAGE -> {
                 Text(
                     text = annotatedText,
                     fontSize = settings.fontSizeSp.sp,
@@ -2121,6 +2236,10 @@ private fun paginateSections(
     val result = mutableListOf<ReaderPageSlice>()
 
     fun estimateBlockHeight(block: DocumentBlock): Float {
+        if (block.kind == BlockKind.IMAGE) {
+            val captionExtra = if (block.text.isNotBlank() && block.text != "插图") 28f else 0f
+            return (availableHeightDp * 0.55f).coerceIn(180f, 300f) + captionExtra + paraSpacingDp
+        }
         val effFontSp = when (block.kind) {
             BlockKind.HEADING_1 -> fontSizeSp + 6f
             BlockKind.HEADING_2 -> fontSizeSp + 3f
@@ -2153,16 +2272,16 @@ private fun paginateSections(
         // Split oversized paragraphs while preserving exact char offsets in sec.plainText
         for (blk in sectionBlocks) {
             val probe = blk.text.take(24)
-            val found = if (probe.isNotEmpty()) rawPlain.indexOf(probe, startIndex = searchCursor) else -1
+            val found = if (probe.isNotEmpty() && blk.kind != BlockKind.IMAGE) rawPlain.indexOf(probe, startIndex = searchCursor) else -1
             val blkStart = if (found >= 0) found else searchCursor
             if (found >= 0) {
                 searchCursor = (found + blk.text.length).coerceAtMost(rawPlain.length)
-            } else {
+            } else if (blk.kind != BlockKind.IMAGE) {
                 searchCursor += blk.text.length
             }
 
             val h = estimateBlockHeight(blk)
-            if (h <= availableHeightDp * 0.85f || blk.text.length < 180) {
+            if (blk.kind == BlockKind.IMAGE || h <= availableHeightDp * 0.85f || blk.text.length < 180) {
                 expandedBlocks.add(Triple(blk, blkStart, blkStart + blk.text.length))
             } else {
                 val chunks = ceil(h / (availableHeightDp * 0.72f)).toInt().coerceAtLeast(2)
@@ -2172,7 +2291,7 @@ private fun paginateSections(
                     val end = (pos + chunkLen).coerceAtMost(blk.text.length)
                     expandedBlocks.add(
                         Triple(
-                            DocumentBlock(blk.kind, blk.text.substring(pos, end)),
+                            DocumentBlock(blk.kind, blk.text.substring(pos, end), blk.imagePath),
                             blkStart + pos,
                             blkStart + end
                         )
@@ -2238,7 +2357,7 @@ private fun PdfReaderCanvas(
     pageTurnNonce: Int,
     pendingStep: Int,
     onUnitChanged: (Int) -> Unit,
-    onTapZone: (globalX: Float) -> Unit
+    onTapZone: (globalX: Float, globalY: Float) -> Unit
 ) {
     val paper = LocalPaperColors.current
     val pagerState = rememberPagerState(initialPage = currentUnitIndex) { totalUnits }
@@ -2262,7 +2381,7 @@ private fun PdfReaderCanvas(
         var bitmap by remember(page) { mutableStateOf<Bitmap?>(null) }
         var scale by remember(page) { mutableFloatStateOf(1f) }
         var offset by remember(page) { mutableStateOf(Offset.Zero) }
-        var rootX by remember { mutableFloatStateOf(0f) }
+        var rootPos by remember { mutableStateOf(Offset.Zero) }
 
         LaunchedEffect(page) {
             bitmap = content.pdfRendererLoader?.invoke(page)
@@ -2271,7 +2390,7 @@ private fun PdfReaderCanvas(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .onGloballyPositioned { rootX = it.positionInRoot().x }
+                .onGloballyPositioned { rootPos = it.positionInRoot() }
                 .pointerInput(page) {
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed = false)
@@ -2306,7 +2425,7 @@ private fun PdfReaderCanvas(
                             }
                         },
                         onTap = { tapOffset ->
-                            onTapZone(rootX + tapOffset.x)
+                            onTapZone(rootPos.x + tapOffset.x, rootPos.y + tapOffset.y)
                         }
                     )
                 }
@@ -2368,7 +2487,7 @@ private fun ComicReaderCanvas(
     pageTurnNonce: Int,
     pendingStep: Int,
     onUnitChanged: (Int) -> Unit,
-    onTapZone: (globalX: Float) -> Unit
+    onTapZone: (globalX: Float, globalY: Float) -> Unit
 ) {
     val paper = LocalPaperColors.current
 
@@ -2382,14 +2501,22 @@ private fun ComicReaderCanvas(
         LaunchedEffect(listState.firstVisibleItemIndex) {
             onUnitChanged(listState.firstVisibleItemIndex)
         }
-        var rootX by remember { mutableFloatStateOf(0f) }
+        LaunchedEffect(pageTurnNonce) {
+            if (pageTurnNonce > 0 && pendingStep != 0) {
+                val stepPx = (listState.layoutInfo.viewportEndOffset.takeIf { it > 0 }?.toFloat() ?: 1200f) * 0.8f
+                listState.animateScrollBy(pendingStep * stepPx)
+            }
+        }
+        var rootPos by remember { mutableStateOf(Offset.Zero) }
         LazyColumn(
             state = listState,
             modifier = Modifier
                 .fillMaxSize()
-                .onGloballyPositioned { rootX = it.positionInRoot().x }
+                .onGloballyPositioned { rootPos = it.positionInRoot() }
                 .pointerInput(Unit) {
-                    detectTapGestures(onTap = { onTapZone(rootX + it.x) })
+                    detectTapGestures(
+                        onTap = { onTapZone(rootPos.x + it.x, rootPos.y + it.y) }
+                    )
                 }
         ) {
             itemsIndexed(content.comicImagePaths) { idx, path ->
@@ -2435,7 +2562,7 @@ private fun ComicReaderCanvas(
             var bmp by remember(page) { mutableStateOf<Bitmap?>(null) }
             var scale by remember(page) { mutableFloatStateOf(1f) }
             var offset by remember(page) { mutableStateOf(Offset.Zero) }
-            var rootX by remember { mutableFloatStateOf(0f) }
+            var rootPos by remember { mutableStateOf(Offset.Zero) }
 
             LaunchedEffect(page) {
                 bmp = withContext(Dispatchers.IO) {
@@ -2445,7 +2572,7 @@ private fun ComicReaderCanvas(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .onGloballyPositioned { rootX = it.positionInRoot().x }
+                    .onGloballyPositioned { rootPos = it.positionInRoot() }
                     .pointerInput(page) {
                         awaitEachGesture {
                             awaitFirstDown(requireUnconsumed = false)
@@ -2475,7 +2602,7 @@ private fun ComicReaderCanvas(
                                     scale = 2f
                                 }
                             },
-                            onTap = { onTapZone(rootX + it.x) }
+                            onTap = { onTapZone(rootPos.x + it.x, rootPos.y + it.y) }
                         )
                     },
                 contentAlignment = Alignment.Center
@@ -2777,3 +2904,139 @@ private fun TtsBottomDock(
         }
     }
 }
+
+@Composable
+private fun ImagePreviewOverlay(
+    imagePath: String,
+    onClose: () -> Unit
+) {
+    var bitmap by remember(imagePath) { mutableStateOf<Bitmap?>(null) }
+    var scale by remember(imagePath) { mutableFloatStateOf(1f) }
+    var offset by remember(imagePath) { mutableStateOf(Offset.Zero) }
+
+    LaunchedEffect(imagePath) {
+        bitmap = withContext(Dispatchers.IO) {
+            decodeSampledBitmap(imagePath, 2400, 2400)
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.94f))
+            .pointerInput(imagePath) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    do {
+                        val event = awaitPointerEvent()
+                        val pointerCount = event.changes.count { it.pressed }
+                        if (pointerCount >= 2 || scale > 1.02f) {
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
+                            val newScale = (scale * zoomChange).coerceIn(1f, 4f)
+                            scale = newScale
+                            offset = if (newScale <= 1.02f) Offset.Zero else offset + panChange
+                            event.changes.forEach { it.consume() }
+                        }
+                    } while (event.changes.any { it.pressed })
+                }
+            }
+            .pointerInput(imagePath) {
+                detectTapGestures(
+                    onDoubleTap = {
+                        if (scale > 1.05f) {
+                            scale = 1f
+                            offset = Offset.Zero
+                        } else {
+                            scale = 2.2f
+                        }
+                    },
+                    onTap = {
+                        if (scale <= 1.05f) {
+                            onClose()
+                        } else {
+                            scale = 1f
+                            offset = Offset.Zero
+                        }
+                    }
+                )
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        val bmp = bitmap
+        if (bmp != null) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = "插图全屏预览",
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(16.dp)
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = offset.x
+                        translationY = offset.y
+                    },
+                contentScale = ContentScale.Fit
+            )
+        } else {
+            Text("正在加载高清插图...", color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
+        }
+
+        IconButton(
+            onClick = onClose,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .statusBarsPadding()
+                .padding(12.dp)
+                .clip(CircleShape)
+                .background(Color.Black.copy(alpha = 0.55f))
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "关闭预览",
+                tint = Color.White
+            )
+        }
+
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = Color.Black.copy(alpha = 0.6f),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 18.dp)
+        ) {
+            Text(
+                text = if (scale > 1.05f) {
+                    "${String.format("%.1f", scale)}x · 轻触还原"
+                } else {
+                    "双指或双击缩放 · 轻触或按返回关闭"
+                },
+                fontSize = 11.sp,
+                color = Color.White.copy(alpha = 0.85f),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+            )
+        }
+    }
+}
+
+private fun decodeSampledBitmap(path: String, reqWidth: Int, reqHeight: Int): Bitmap? {
+    return runCatching {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, opts)
+        var inSampleSize = 1
+        val height = opts.outHeight
+        val width = opts.outWidth
+        if (height > reqHeight || width > reqWidth) {
+            val halfHeight = height / 2
+            val halfWidth = width / 2
+            while ((halfHeight / inSampleSize) >= reqHeight && (halfWidth / inSampleSize) >= reqWidth) {
+                inSampleSize *= 2
+            }
+        }
+        val decodeOpts = BitmapFactory.Options().apply { this.inSampleSize = inSampleSize }
+        BitmapFactory.decodeFile(path, decodeOpts)
+    }.getOrNull()
+}
+

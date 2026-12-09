@@ -208,6 +208,7 @@ function detectImageMime(bytes: Uint8Array): string | null {
   if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47)
     return 'image/png';
   if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return 'image/gif';
+  if (bytes[0] === 0x42 && bytes[1] === 0x4d) return 'image/bmp';
   if (
     bytes.length >= 12 &&
     bytes[0] === 0x52 &&
@@ -430,7 +431,14 @@ export async function parseMobiOrAzw3(
     .replace(/<img([^>]*?)recindex=["']?(\d+)["']?([^>]*)>/gi, (_, before, numStr, after) => {
       const recIdx = parseInt(numStr, 10);
       const url = imageMap.get(recIdx);
-      return url ? `<img${before} src="${url}"${after}>` : '';
+      if (!url) return '';
+      const cleanedBefore = String(before).replace(/\s+src=["'][^"']*["']/gi, '');
+      const cleanedAfter = String(after).replace(/\s+src=["'][^"']*["']/gi, '');
+      return `<img${cleanedBefore} src="${url}"${cleanedAfter}>`;
+    })
+    .replace(/kindle:embed:([0-9a-fA-F]+)(?:\?[^"'\s>]*)?/gi, (match, hexStr) => {
+      const recIdx = parseInt(hexStr, 16);
+      return imageMap.get(recIdx) || match;
     });
 
   const rawParts = normalizedHtml.split('<!--SUYE_PAGEBREAK-->').filter((p) => p.trim().length > 0);
@@ -442,7 +450,9 @@ export async function parseMobiOrAzw3(
   for (let i = 0; i < partsToRender.length; i++) {
     const clean = DOMPurify.sanitize(partsToRender[i], {
       USE_PROFILES: { html: true },
-      ADD_ATTR: ['id', 'src'],
+      ADD_ATTR: ['id', 'src', 'alt'],
+      ALLOWED_URI_REGEXP:
+        /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|matrix|blob):|data:image\/|[^a-z]|[a-z+.-]+(?:[^a-z+.\-:]|$))/i,
     });
     const doc = new DOMParser().parseFromString(`<div>${clean}</div>`, 'text/html');
     const root = doc.body.firstElementChild as HTMLElement | null;

@@ -8,6 +8,7 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.text.Html
+import android.util.Base64
 import android.util.Xml
 import com.suye.reader.model.BlockKind
 import com.suye.reader.model.BookEntity
@@ -27,6 +28,7 @@ import org.xmlpull.v1.XmlPullParser
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.net.URLDecoder
 import java.nio.charset.Charset
 import java.util.zip.ZipInputStream
 
@@ -124,6 +126,28 @@ object DocumentParser {
         } else {
             utf8
         }
+    }
+
+    internal fun saveDataUriImage(dataUri: String, imgDir: File, counter: IntArray): String? {
+        if (!dataUri.startsWith("data:image/", ignoreCase = true)) return null
+        val commaIdx = dataUri.indexOf(',')
+        if (commaIdx <= 0) return null
+        val header = dataUri.substring(0, commaIdx).lowercase()
+        if (!header.contains(";base64")) return null
+        val ext = when {
+            header.contains("png") -> "png"
+            header.contains("webp") -> "webp"
+            header.contains("gif") -> "gif"
+            else -> "jpg"
+        }
+        val b64 = dataUri.substring(commaIdx + 1).replace(Regex("\\s+"), "")
+        val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: return null
+        if (bytes.isEmpty()) return null
+        val outFile = File(imgDir, "data_${counter[0]++}.$ext")
+        return runCatching {
+            FileOutputStream(outFile).use { it.write(bytes) }
+            outFile.absolutePath
+        }.getOrNull()
     }
 
     private fun parsePdf(
@@ -234,14 +258,47 @@ object DocumentParser {
             event = parser.next()
         }
 
+        val imgDir = File(context.cacheDir, "epub_imgs_${System.currentTimeMillis()}").apply { mkdirs() }
+        val dataCounter = intArrayOf(0)
+        val localImageMap = mutableMapOf<String, String>()
+        val imageByNameFallback = mutableMapOf<String, String>()
+        var assetIdx = 0
+        entries.forEach { (zipKey, imgBytes) ->
+            val lowerKey = zipKey.lowercase()
+            if (lowerKey.matches(Regex(".*\\.(png|jpe?g|webp|gif|bmp)$"))) {
+                val ext = lowerKey.substringAfterLast('.', "jpg")
+                val outFile = File(imgDir, "img_${assetIdx++}.$ext")
+                runCatching { FileOutputStream(outFile).use { it.write(imgBytes) } }
+                val absPath = outFile.absolutePath
+                localImageMap[lowerKey] = absPath
+                val baseName = lowerKey.substringAfterLast('/')
+                if (!imageByNameFallback.containsKey(baseName)) {
+                    imageByNameFallback[baseName] = absPath
+                }
+            }
+        }
+
         val sections = mutableListOf<DocumentSection>()
         spine.forEachIndexed { _, idRef ->
             val path = manifest[idRef] ?: return@forEachIndexed
-            val htmlBytes = entries[path] ?: return@forEachIndexed
+            val htmlBytes = entries[path]
+                ?: entries.entries.firstOrNull { it.key.equals(path, ignoreCase = true) }?.value
+                ?: return@forEachIndexed
             val htmlText = decodeSmartText(htmlBytes)
-            val (blocks, paragraphs) = extractHtmlBlocks(htmlText)
+            val (blocks, paragraphs) = extractHtmlBlocks(htmlText) { rawSrc ->
+                val cleanSrc = rawSrc.trim()
+                if (cleanSrc.startsWith("data:image/", ignoreCase = true)) {
+                    saveDataUriImage(cleanSrc, imgDir, dataCounter)
+                } else {
+                    val decoded = runCatching { URLDecoder.decode(cleanSrc, "UTF-8") }.getOrDefault(cleanSrc)
+                    val resolved = resolveRelative(path, decoded).lowercase()
+                    localImageMap[resolved]
+                        ?: localImageMap[decoded.removePrefix("/").lowercase()]
+                        ?: imageByNameFallback[resolved.substringAfterLast('/')]
+                }
+            }
             val plain = paragraphs.joinToString("\n\n")
-            if (plain.isEmpty()) return@forEachIndexed
+            if (plain.isEmpty() && blocks.none { it.kind == BlockKind.IMAGE }) return@forEachIndexed
             val heading = blocks.firstOrNull {
                 it.kind == BlockKind.HEADING_1 || it.kind == BlockKind.HEADING_2
             }?.text?.take(42) ?: paragraphs.firstOrNull()?.take(36) ?: "第 ${sections.size + 1} 章"
@@ -269,7 +326,8 @@ object DocumentParser {
             author = parsedAuthor,
             outline = outline,
             sections = sections,
-            plainChunks = sections.map { it.title to it.plainText }
+            plainChunks = sections.map { it.title to it.plainText },
+            cleanup = { runCatching { imgDir.deleteRecursively() } }
         )
     }
 
@@ -287,9 +345,22 @@ object DocumentParser {
     }
 
     private fun resolveRelative(baseFile: String, relative: String): String {
-        val clean = relative.substringBefore("#")
-        val parent = baseFile.substringBeforeLast("/", "")
-        return if (parent.isEmpty()) clean else "$parent/$clean"
+        val clean = relative.substringBefore("#").substringBefore("?").trim()
+        val combined = if (clean.startsWith("/")) {
+            clean.removePrefix("/")
+        } else {
+            val parent = baseFile.substringBeforeLast("/", "")
+            if (parent.isEmpty()) clean else "$parent/$clean"
+        }
+        val stack = mutableListOf<String>()
+        for (segment in combined.split('/')) {
+            when (segment) {
+                "", "." -> Unit
+                ".." -> if (stack.isNotEmpty()) stack.removeAt(stack.lastIndex)
+                else -> stack.add(segment)
+            }
+        }
+        return stack.joinToString("/")
     }
 
     private fun parseDocx(
@@ -298,20 +369,47 @@ object DocumentParser {
         title: String,
         author: String
     ): ParsedBookContent {
-        var docXmlBytes: ByteArray? = null
+        val entries = mutableMapOf<String, ByteArray>()
         context.contentResolver.openInputStream(uri)?.use { stream ->
             ZipInputStream(stream).use { zip ->
                 var entry = zip.nextEntry
                 while (entry != null) {
-                    if (entry.name == "word/document.xml") {
-                        docXmlBytes = zip.readBytes()
-                        break
+                    if (!entry.isDirectory) {
+                        entries[entry.name] = zip.readBytes()
                     }
                     entry = zip.nextEntry
                 }
             }
         }
-        val xmlBytes = docXmlBytes ?: throw IllegalStateException("未找到 DOCX 正文内容 (word/document.xml)。")
+        val xmlBytes = entries["word/document.xml"]
+            ?: throw IllegalStateException("未找到 DOCX 正文内容 (word/document.xml)。")
+
+        val imgDir = File(context.cacheDir, "docx_imgs_${System.currentTimeMillis()}").apply { mkdirs() }
+        val relImageMap = mutableMapOf<String, String>()
+        entries["word/_rels/document.xml.rels"]?.let { relsBytes ->
+            val relParser = Xml.newPullParser()
+            relParser.setInput(ByteArrayInputStream(relsBytes), "UTF-8")
+            var relEvent = relParser.eventType
+            var idx = 0
+            while (relEvent != XmlPullParser.END_DOCUMENT) {
+                if (relEvent == XmlPullParser.START_TAG && relParser.name == "Relationship") {
+                    val rId = relParser.getAttributeValue(null, "Id")
+                    val target = relParser.getAttributeValue(null, "Target")
+                    if (!rId.isNullOrBlank() && !target.isNullOrBlank()) {
+                        val zipPath = resolveRelative("word/document.xml", target)
+                        val mediaBytes = entries[zipPath]
+                            ?: entries.entries.firstOrNull { it.key.equals(zipPath, ignoreCase = true) }?.value
+                        if (mediaBytes != null && zipPath.lowercase().matches(Regex(".*\\.(png|jpe?g|webp|gif|bmp)$"))) {
+                            val ext = zipPath.substringAfterLast('.', "jpg").lowercase()
+                            val outFile = File(imgDir, "docx_${idx++}.$ext")
+                            runCatching { FileOutputStream(outFile).use { it.write(mediaBytes) } }
+                            relImageMap[rId] = outFile.absolutePath
+                        }
+                    }
+                }
+                relEvent = relParser.next()
+            }
+        }
 
         val paragraphs = mutableListOf<String>()
         val blocks = mutableListOf<DocumentBlock>()
@@ -322,6 +420,7 @@ object DocumentParser {
 
         val currentPara = StringBuilder()
         var currentStyle = ""
+        val pendingParaImages = mutableListOf<String>()
         var event = parser.eventType
         while (event != XmlPullParser.END_DOCUMENT) {
             when (event) {
@@ -330,12 +429,25 @@ object DocumentParser {
                         "p" -> {
                             currentPara.clear()
                             currentStyle = ""
+                            pendingParaImages.clear()
                         }
                         "pStyle" -> {
                             currentStyle = parser.getAttributeValue(null, "val") ?: ""
                         }
                         "t" -> {
                             currentPara.append(parser.nextText())
+                        }
+                        "blip", "imagedata" -> {
+                            for (a in 0 until parser.attributeCount) {
+                                val attrName = parser.getAttributeName(a)
+                                if (attrName == "embed" || attrName == "id") {
+                                    val rId = parser.getAttributeValue(a)
+                                    val localImg = relImageMap[rId]
+                                    if (localImg != null) {
+                                        pendingParaImages.add(localImg)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -365,6 +477,9 @@ object DocumentParser {
                                 outline.add(OutlineNode(title = line, level = lvl, unitIndex = 0))
                             }
                         }
+                        pendingParaImages.forEach { imgPath ->
+                            blocks.add(DocumentBlock(kind = BlockKind.IMAGE, text = "", imagePath = imgPath))
+                        }
                     }
                 }
             }
@@ -384,7 +499,8 @@ object DocumentParser {
             author = author,
             outline = outline.ifEmpty { listOf(OutlineNode(title, 1, 0)) },
             sections = listOf(section),
-            plainChunks = listOf("正文" to fullText)
+            plainChunks = listOf("正文" to fullText),
+            cleanup = { runCatching { imgDir.deleteRecursively() } }
         )
     }
 
@@ -644,13 +760,33 @@ object DocumentParser {
         author: String
     ): ParsedBookContent {
         val raw = decodeSmartText(readBytes(context, uri))
-        return buildMarkdownContent(raw, title, author)
+        val imgDir = File(context.cacheDir, "md_imgs_${System.currentTimeMillis()}").apply { mkdirs() }
+        return buildMarkdownContent(raw, title, author, imgDir)
     }
 
-    internal fun extractHtmlBlocks(rawHtml: String): Pair<List<DocumentBlock>, List<String>> {
+    internal fun extractHtmlBlocks(
+        rawHtml: String,
+        imageResolver: (String) -> String? = { null }
+    ): Pair<List<DocumentBlock>, List<String>> {
         val cleanedHtml = rawHtml
             .replace(Regex("(?is)<(script|style|head)[^>]*>.*?</\\1>"), "")
-        val tagged = cleanedHtml
+
+        val svgResolved = cleanedHtml.replace(
+            Regex("(?is)<svg\\b[^>]*>.*?<(?:image|img)\\b[^>]*?(?:xlink:href|href|src)\\s*=\\s*[\"']([^\"']+)[\"'][^>]*>.*?</svg>")
+        ) { match ->
+            val src = match.groupValues[1].replace("&amp;", "&").trim()
+            "\n@@IMG@@$src@@ALT@@插图@@ENDIMG@@\n"
+        }
+
+        val tagged = svgResolved
+            .replace(Regex("(?is)<img\\b([^>]*)>")) { match ->
+                val attrs = match.groupValues[1]
+                val srcMatch = Regex("(?is)(?:\\bsrc|\\bdata-src|\\bxlink:href)\\s*=\\s*[\"']([^\"']+)[\"']").find(attrs)
+                val altMatch = Regex("(?is)\\balt\\s*=\\s*[\"']([^\"']*)[\"']").find(attrs)
+                val src = srcMatch?.groupValues?.get(1)?.replace("&amp;", "&")?.trim().orEmpty()
+                val alt = altMatch?.groupValues?.get(1)?.trim().orEmpty()
+                if (src.isNotEmpty()) "\n@@IMG@@$src@@ALT@@$alt@@ENDIMG@@\n" else ""
+            }
             .replace(Regex("(?is)<h1[^>]*>(.*?)</h1>")) { "\n@@H1@@" + stripTags(it.groupValues[1]) + "\n" }
             .replace(Regex("(?is)<h2[^>]*>(.*?)</h2>")) { "\n@@H2@@" + stripTags(it.groupValues[1]) + "\n" }
             .replace(Regex("(?is)<h[3-6][^>]*>(.*?)</h[3-6]>")) { "\n@@H3@@" + stripTags(it.groupValues[1]) + "\n" }
@@ -664,6 +800,16 @@ object DocumentParser {
         plain.split(Regex("\n+")).forEach { rawLine ->
             val line = rawLine.trim()
             if (line.isEmpty()) return@forEach
+            if (line.startsWith("@@IMG@@")) {
+                val imgPayload = line.removePrefix("@@IMG@@").removeSuffix("@@ENDIMG@@")
+                val srcPart = imgPayload.substringBefore("@@ALT@@").trim()
+                val altPart = imgPayload.substringAfter("@@ALT@@", "").trim()
+                val localPath = imageResolver(srcPart)
+                if (!localPath.isNullOrBlank()) {
+                    blocks.add(DocumentBlock(kind = BlockKind.IMAGE, text = altPart, imagePath = localPath))
+                }
+                return@forEach
+            }
             val (kind, text) = when {
                 line.startsWith("@@H1@@") -> BlockKind.HEADING_1 to line.removePrefix("@@H1@@").trim()
                 line.startsWith("@@H2@@") -> BlockKind.HEADING_2 to line.removePrefix("@@H2@@").trim()
@@ -687,7 +833,13 @@ object DocumentParser {
             .trim()
     }
 
-    private fun buildMarkdownContent(raw: String, title: String, author: String): ParsedBookContent {
+    private fun buildMarkdownContent(
+        raw: String,
+        title: String,
+        author: String,
+        imgDir: File? = null
+    ): ParsedBookContent {
+        val dataCounter = intArrayOf(0)
         val lines = raw.replace("\r\n", "\n").split("\n")
         val outline = mutableListOf<OutlineNode>()
         val sections = mutableListOf<DocumentSection>()
@@ -781,6 +933,20 @@ object DocumentParser {
                 trimmed == "---" || trimmed == "***" -> {
                     // visual separator handled by layout spacing
                 }
+                trimmed.startsWith("![") -> {
+                    val imgMatch = Regex("^!\\[([^\\]]*)]\\(([^)\\s]+)(?:\\s+\"[^\"]*\")?\\)").find(trimmed)
+                    if (imgMatch != null && imgDir != null) {
+                        val alt = imgMatch.groupValues[1].trim()
+                        val src = imgMatch.groupValues[2].trim()
+                        val localPath = saveDataUriImage(src, imgDir, dataCounter)
+                        if (localPath != null) {
+                            currentBlocks.add(DocumentBlock(BlockKind.IMAGE, alt, imagePath = localPath))
+                        } else if (alt.isNotEmpty()) {
+                            currentBlocks.add(DocumentBlock(BlockKind.BODY, alt))
+                            currentParagraphs.add(alt)
+                        }
+                    }
+                }
                 trimmed.isNotEmpty() -> {
                     val cleaned = trimmed
                         .replace(Regex("!\\[([^\\]]*)]\\([^)]*\\)"), "$1")
@@ -810,7 +976,8 @@ object DocumentParser {
                 sections.mapIndexed { idx, s -> OutlineNode(s.title, 1, idx) }
             },
             sections = sections,
-            plainChunks = sections.map { it.title to it.plainText }
+            plainChunks = sections.map { it.title to it.plainText },
+            cleanup = { imgDir?.let { runCatching { it.deleteRecursively() } } }
         )
     }
 
@@ -878,7 +1045,11 @@ object DocumentParser {
         author: String
     ): ParsedBookContent {
         val raw = decodeSmartText(readBytes(context, uri))
-        val (blocks, paras) = extractHtmlBlocks(raw)
+        val imgDir = File(context.cacheDir, "html_imgs_${System.currentTimeMillis()}").apply { mkdirs() }
+        val dataCounter = intArrayOf(0)
+        val (blocks, paras) = extractHtmlBlocks(raw) { src ->
+            saveDataUriImage(src, imgDir, dataCounter)
+        }
         val plain = paras.joinToString("\n\n")
         return ParsedBookContent(
             format = DocumentFormat.HTML,
@@ -889,7 +1060,8 @@ object DocumentParser {
             }.map { OutlineNode(it.text, if (it.kind == BlockKind.HEADING_1) 1 else 2, 0) }
                 .ifEmpty { listOf(OutlineNode(title, 1, 0)) },
             sections = listOf(DocumentSection(title, paras, plain, blocks)),
-            plainChunks = listOf("网页正文" to plain)
+            plainChunks = listOf("网页正文" to plain),
+            cleanup = { runCatching { imgDir.deleteRecursively() } }
         )
     }
 

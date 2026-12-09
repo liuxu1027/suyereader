@@ -1,5 +1,6 @@
 package com.suye.reader.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -106,6 +107,10 @@ fun BookshelfScreen(
 
     var detailTarget by remember { mutableStateOf<BookEntity?>(null) }
     var deleteConfirmTarget by remember { mutableStateOf<BookEntity?>(null) }
+
+    BackHandler(enabled = searchQuery.isNotEmpty()) {
+        searchQuery = ""
+    }
 
     val filteredBooks = remember(books, selectedCategory, searchQuery) {
         books.filter { book ->

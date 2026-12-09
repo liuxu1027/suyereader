@@ -12,6 +12,8 @@ import {
   Trash2,
   Volume2,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { formatLabel } from '../lib/formatParsers';
 import {
@@ -53,6 +55,7 @@ interface ReaderViewProps {
   ) => void;
   onAddAnnotation: (ann: AnnotationRecord) => void;
   onDeleteAnnotation: (id: string) => void;
+  onRegisterBackHandler?: (handler: () => boolean) => void;
 }
 
 type DrawerTab = 'toc' | 'annotations' | 'search';
@@ -74,6 +77,7 @@ export function ReaderView({
   onProgressUpdate,
   onAddAnnotation,
   onDeleteAnnotation,
+  onRegisterBackHandler,
 }: ReaderViewProps) {
   const totalUnits = useMemo(() => {
     if (parsed.format === 'pdf') return parsed.pdfProxy?.numPages || 1;
@@ -86,10 +90,13 @@ export function ReaderView({
   const [currentUnitIndex, setCurrentUnitIndex] = useState(() =>
     Math.min(Math.max(0, book.currentUnitIndex || 0), Math.max(0, totalUnits - 1))
   );
+  const [barsVisible, setBarsVisible] = useState(true);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('toc');
   const [typographyOpen, setTypographyOpen] = useState(false);
   const [searchInput, setSearchInput] = useState('');
+  const [previewImage, setPreviewImage] = useState<{ src: string; alt: string } | null>(null);
+  const [previewZoom, setPreviewZoom] = useState(1);
 
   // Text selection & note composer state
   const [selectionPopup, setSelectionPopup] = useState<{
@@ -609,18 +616,184 @@ export function ReaderView({
   const isComicFormat = ['cbz', 'image'].includes(parsed.format);
   const isCodeFormat = ['json', 'code'].includes(parsed.format);
 
+  const dismissTopLayer = useCallback((): boolean => {
+    if (previewImage) {
+      setPreviewImage(null);
+      return true;
+    }
+    if (noteComposer) {
+      setNoteComposer(null);
+      return true;
+    }
+    if (selectionPopup) {
+      setSelectionPopup(null);
+      window.getSelection()?.removeAllRanges();
+      return true;
+    }
+    if (typographyOpen) {
+      setTypographyOpen(false);
+      return true;
+    }
+    if (drawerOpen) {
+      setDrawerOpen(false);
+      return true;
+    }
+    if (ttsOpen) {
+      ttsPlayingRef.current = false;
+      setTtsPlaying(false);
+      stopWebTts();
+      setTtsOpen(false);
+      return true;
+    }
+    return false;
+  }, [drawerOpen, noteComposer, previewImage, selectionPopup, ttsOpen, typographyOpen]);
+
+  useEffect(() => {
+    onRegisterBackHandler?.(dismissTopLayer);
+  }, [dismissTopLayer, onRegisterBackHandler]);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        const consumed = dismissTopLayer();
+        if (consumed) {
+          e.preventDefault();
+        } else {
+          stopWebTts();
+          onBack();
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [dismissTopLayer, onBack]);
+
+  const turnPageByTap = useCallback(
+    (delta: -1 | 1) => {
+      if (isProseFormat) {
+        if (settings.pageLayout === 'scroll') {
+          window.scrollBy({ top: delta * window.innerHeight * 0.82, behavior: 'smooth' });
+        } else {
+          const atTop = window.scrollY <= 24;
+          const atBottom =
+            window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 24;
+          if (delta > 0) {
+            if (!atBottom) {
+              window.scrollBy({ top: window.innerHeight * 0.82, behavior: 'smooth' });
+            } else if (currentUnitIndex < totalUnits - 1) {
+              handleUnitChange(currentUnitIndex + 1);
+              window.scrollTo({ top: 0, behavior: 'auto' });
+            }
+          } else {
+            if (!atTop) {
+              window.scrollBy({ top: -window.innerHeight * 0.82, behavior: 'smooth' });
+            } else if (currentUnitIndex > 0) {
+              handleUnitChange(currentUnitIndex - 1);
+              window.scrollTo({ top: 0, behavior: 'auto' });
+            }
+          }
+        }
+        return;
+      }
+
+      if (parsed.format === 'pdf') {
+        if (settings.pageLayout === 'scroll') {
+          window.scrollBy({ top: delta * window.innerHeight * 0.82, behavior: 'smooth' });
+        } else {
+          handleUnitChange(currentUnitIndex + delta);
+          window.scrollTo({ top: 0, behavior: 'auto' });
+        }
+        return;
+      }
+
+      if (isComicFormat) {
+        if (settings.comicViewMode === 'webtoon') {
+          window.scrollBy({ top: delta * window.innerHeight * 0.82, behavior: 'smooth' });
+        } else {
+          const step = settings.comicViewMode === 'double' ? 2 : 1;
+          handleUnitChange(currentUnitIndex + delta * step);
+        }
+        return;
+      }
+
+      if (isSheetFormat) {
+        handleUnitChange(currentUnitIndex + delta);
+        return;
+      }
+
+      if (isCodeFormat) {
+        window.scrollBy({ top: delta * window.innerHeight * 0.82, behavior: 'smooth' });
+      }
+    },
+    [
+      currentUnitIndex,
+      handleUnitChange,
+      isCodeFormat,
+      isComicFormat,
+      isProseFormat,
+      isSheetFormat,
+      parsed.format,
+      settings.comicViewMode,
+      settings.pageLayout,
+      totalUnits,
+    ]
+  );
+
+  const handleCanvasClick = (e: React.MouseEvent<HTMLElement>) => {
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
+      return;
+    }
+    if (selectionPopup) {
+      setSelectionPopup(null);
+      return;
+    }
+
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+
+    const proseImg = target.closest('.reader-prose img');
+    if (proseImg instanceof HTMLImageElement && proseImg.src) {
+      setPreviewZoom(1);
+      setPreviewImage({ src: proseImg.src, alt: proseImg.alt || '书籍插图' });
+      return;
+    }
+
+    if (
+      target.closest(
+        'button, a, input, textarea, select, label, [role="button"], mark, nav'
+      )
+    ) {
+      return;
+    }
+
+    const rx = e.clientX / Math.max(1, window.innerWidth);
+    const ry = e.clientY / Math.max(1, window.innerHeight);
+    const isPrevZone = rx < 0.22 || (ry >= 0.55 && rx < 0.44);
+    const isNextZone = rx > 0.78 || (ry >= 0.55 && rx > 0.56);
+
+    if (isPrevZone) {
+      turnPageByTap(-1);
+    } else if (isNextZone) {
+      turnPageByTap(1);
+    } else {
+      setBarsVisible((v) => !v);
+    }
+  };
+
   return (
     <div className="min-h-screen flex flex-col bg-[var(--paper-bg)] text-[var(--paper-ink)]">
       {/* Compact Sticky Reader Top Bar */}
-      <header className="sticky top-0 z-30 h-14 border-b border-[var(--paper-border)] bg-[var(--paper-bg)]/95 backdrop-blur-md">
-        <div className="max-w-7xl mx-auto h-full px-3 sm:px-6 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-2 min-w-0">
-            <button
-              type="button"
-              onClick={() => {
-                stopWebTts();
-                onBack();
-              }}
+      {barsVisible && (
+        <header className="sticky top-0 z-30 h-14 border-b border-[var(--paper-border)] bg-[var(--paper-bg)]/95 backdrop-blur-md">
+          <div className="max-w-7xl mx-auto h-full px-3 sm:px-6 flex items-center justify-between gap-4">
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={() => {
+                  stopWebTts();
+                  onBack();
+                }}
               className="min-h-[44px] px-2.5 rounded-lg flex items-center gap-1.5 text-sm font-medium text-[var(--paper-ink)] hover:bg-[var(--paper-surface)] transition-colors whitespace-nowrap shrink-0"
             >
               <ArrowLeft className="w-4 h-4" />
@@ -708,10 +881,12 @@ export function ReaderView({
           </div>
         </div>
       </header>
+      )}
 
       {/* Main Reader Canvas */}
       <main
         ref={contentAreaRef}
+        onClick={handleCanvasClick}
         onMouseUp={handleTextMouseUp}
         onTouchEnd={handleTextMouseUp}
         className="flex-1 w-full"
@@ -772,8 +947,8 @@ export function ReaderView({
         )}
       </main>
 
-      {/* Mobile Bottom Thumb Bar (hidden when TTS bar is open or on desktop) */}
-      {!ttsOpen && (
+      {/* Mobile Bottom Thumb Bar (hidden when bars hidden or TTS bar is open) */}
+      {barsVisible && !ttsOpen && (
         <nav
           aria-label="移动端快捷阅读栏"
           className="md:hidden fixed bottom-0 left-0 right-0 z-30 h-14 border-t border-[var(--paper-border)] bg-[var(--paper-bg)]/95 backdrop-blur-md grid grid-cols-4"
@@ -1382,6 +1557,79 @@ export function ReaderView({
             setTtsOpen(false);
           }}
         />
+      )}
+
+      {/* Quiet Progress Pill When Bars Are Hidden */}
+      {!barsVisible && !ttsOpen && (
+        <button
+          type="button"
+          onClick={() => setBarsVisible(true)}
+          className="fixed bottom-3 left-1/2 -translate-x-1/2 z-20 px-3 py-1 rounded-full bg-[var(--paper-elevated)]/85 border border-[var(--paper-border)] text-[11px] text-[var(--paper-muted)] shadow-sm backdrop-blur-xs"
+        >
+          {parsed.title || book.title} · {book.progress}% · 点击中上区呼出菜单
+        </button>
+      )}
+
+      {/* Full-Screen Zoomable Illustration Preview Modal */}
+      {previewImage && (
+        <div
+          className="fixed inset-0 z-50 bg-black/92 backdrop-blur-xs flex flex-col items-center justify-center p-4"
+          onClick={() => setPreviewImage(null)}
+        >
+          <div
+            className="absolute top-4 right-4 z-10 flex items-center gap-2"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => setPreviewZoom((z) => Math.max(0.75, Number((z - 0.35).toFixed(2))))}
+              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 transition-colors"
+              aria-label="缩小插图"
+            >
+              <ZoomOut className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setPreviewZoom(1)}
+              className="min-h-[40px] px-3 rounded-full bg-white/15 text-white text-xs tabular-nums hover:bg-white/25 transition-colors"
+            >
+              {Math.round(previewZoom * 100)}%
+            </button>
+            <button
+              type="button"
+              onClick={() => setPreviewZoom((z) => Math.min(3.5, Number((z + 0.35).toFixed(2))))}
+              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 transition-colors"
+              aria-label="放大插图"
+            >
+              <ZoomIn className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setPreviewImage(null)}
+              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 transition-colors"
+              aria-label="关闭大图预览"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div
+            className="max-w-full max-h-[85vh] overflow-auto flex items-center justify-center p-2"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <img
+              src={previewImage.src}
+              alt={previewImage.alt}
+              onDoubleClick={() => setPreviewZoom((z) => (z > 1.1 ? 1 : 2))}
+              style={{ transform: `scale(${previewZoom})`, transformOrigin: 'center center' }}
+              className="max-w-full max-h-[82vh] object-contain rounded-lg transition-transform duration-150 cursor-zoom-out"
+            />
+          </div>
+
+          <p className="mt-3 text-xs text-white/75">
+            {previewImage.alt} · 双击图片缩放 · 按 Esc 或点击背景关闭
+          </p>
+        </div>
       )}
     </div>
   );

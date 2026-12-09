@@ -129,13 +129,35 @@ function escapeHtml(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
+const SAFE_READER_URI_REGEX =
+  /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|matrix|blob):|data:image\/|[^a-z]|[a-z+.-]+(?:[^a-z+.\-:]|$))/i;
+
+function decodeUriSafe(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function guessImageMime(path: string): string {
+  const lower = path.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.bmp')) return 'image/bmp';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  return 'image/jpeg';
+}
+
 function extractHeadingsFromHtml(
   html: string,
   unitIndex: number
 ): { sanitizedHtml: string; outline: OutlineItem[]; plainText: string } {
   const clean = DOMPurify.sanitize(html, {
     USE_PROFILES: { html: true },
-    ADD_ATTR: ['target', 'id'],
+    ADD_ATTR: ['target', 'id', 'src', 'alt'],
+    ALLOWED_URI_REGEXP: SAFE_READER_URI_REGEX,
   });
   const doc = new DOMParser().parseFromString(`<div>${clean}</div>`, 'text/html');
   const root = doc.body.firstElementChild as HTMLElement | null;
@@ -329,27 +351,80 @@ async function parseEpub(buffer: ArrayBuffer, fallbackTitle: string): Promise<Pa
     const properties = item.getAttribute('properties') || '';
     if (id && href) {
       manifestMap.set(id, {
-        href: resolveZipPath(opfPath, decodeURIComponent(href)),
+        href: resolveZipPath(opfPath, decodeUriSafe(href)),
         mediaType,
         properties,
       });
     }
   });
 
-  // Preload image resources as Blob URLs
+  // Preload image resources as Blob URLs (manifest entries + fallback ZIP image scan)
   const assetUrlMap = new Map<string, string>();
+  const lowerAssetUrlMap = new Map<string, string>();
+  const basenameAssetMap = new Map<string, string>();
+
+  const registerAssetUrl = (path: string, url: string) => {
+    assetUrlMap.set(path, url);
+    lowerAssetUrlMap.set(path.toLowerCase(), url);
+    const base = path.split('/').pop()?.toLowerCase();
+    if (base && !basenameAssetMap.has(base)) {
+      basenameAssetMap.set(base, url);
+    }
+  };
+
   for (const [, item] of manifestMap.entries()) {
-    if (item.mediaType.startsWith('image/')) {
-      const entry = zip.file(item.href);
+    const isImageItem =
+      item.mediaType.startsWith('image/') ||
+      /\.(png|jpe?g|webp|gif|bmp|svg)$/i.test(item.href);
+    if (isImageItem) {
+      const entry =
+        zip.file(item.href) ||
+        Object.values(zip.files).find(
+          (f) => !f.dir && f.name.toLowerCase() === item.href.toLowerCase()
+        );
       if (entry) {
         const imgBlob = await entry.async('blob');
-        const typedBlob = new Blob([imgBlob], { type: item.mediaType });
+        const mime = item.mediaType.startsWith('image/')
+          ? item.mediaType
+          : guessImageMime(entry.name);
+        const typedBlob = new Blob([imgBlob], { type: mime });
         const url = URL.createObjectURL(typedBlob);
         blobUrls.push(url);
-        assetUrlMap.set(item.href, url);
+        registerAssetUrl(item.href, url);
+        if (entry.name !== item.href) registerAssetUrl(entry.name, url);
       }
     }
   }
+
+  for (const entry of Object.values(zip.files)) {
+    if (
+      !entry.dir &&
+      /\.(png|jpe?g|webp|gif|bmp|svg)$/i.test(entry.name) &&
+      !assetUrlMap.has(entry.name) &&
+      !lowerAssetUrlMap.has(entry.name.toLowerCase())
+    ) {
+      const imgBlob = await entry.async('blob');
+      const typedBlob = new Blob([imgBlob], { type: guessImageMime(entry.name) });
+      const url = URL.createObjectURL(typedBlob);
+      blobUrls.push(url);
+      registerAssetUrl(entry.name, url);
+    }
+  }
+
+  const lookupImageUrl = (baseHref: string, rawSrc: string | null): string | null => {
+    if (!rawSrc) return null;
+    const trimmed = rawSrc.trim();
+    if (!trimmed) return null;
+    if (/^(data:image\/|https?:|blob:)/i.test(trimmed)) return trimmed;
+    const decoded = decodeUriSafe(trimmed);
+    const resolved = resolveZipPath(baseHref, decoded);
+    const byExact = assetUrlMap.get(resolved) || lowerAssetUrlMap.get(resolved.toLowerCase());
+    if (byExact) return byExact;
+    const relNoLead = decoded.split('#')[0].replace(/^\.?\/+/, '').toLowerCase();
+    if (lowerAssetUrlMap.has(relNoLead)) return lowerAssetUrlMap.get(relNoLead)!;
+    const base = relNoLead.split('/').pop();
+    return base ? basenameAssetMap.get(base) || null : null;
+  };
 
   const spineIds: string[] = [];
   opfDoc.querySelectorAll('spine > itemref').forEach((ref) => {
@@ -363,20 +438,42 @@ async function parseEpub(buffer: ArrayBuffer, fallbackTitle: string): Promise<Pa
   for (let i = 0; i < spineIds.length; i++) {
     const item = manifestMap.get(spineIds[i]);
     if (!item) continue;
-    const fileEntry = zip.file(item.href);
+    const fileEntry =
+      zip.file(item.href) ||
+      Object.values(zip.files).find(
+        (f) => !f.dir && f.name.toLowerCase() === item.href.toLowerCase()
+      );
     if (!fileEntry) continue;
     const rawHtml = await fileEntry.async('string');
     const parsedHtml = new DOMParser().parseFromString(rawHtml, 'text/html');
 
+    // Convert <svg> wrappers containing <image> (common for EPUB covers & full-page art) into standard <img>
+    parsedHtml.querySelectorAll('svg').forEach((svgEl) => {
+      const svgImg = svgEl.querySelector('image');
+      if (!svgImg) return;
+      const srcAttr =
+        svgImg.getAttribute('xlink:href') ||
+        svgImg.getAttribute('href') ||
+        svgImg.getAttribute('src');
+      const resolvedUrl = lookupImageUrl(item.href, srcAttr);
+      if (resolvedUrl) {
+        const replacement = parsedHtml.createElement('img');
+        replacement.setAttribute('src', resolvedUrl);
+        replacement.setAttribute('alt', svgEl.getAttribute('aria-label') || '书籍插图');
+        svgEl.replaceWith(replacement);
+      }
+    });
+
     // Rewrite embedded image URLs
     parsedHtml.querySelectorAll('img, image').forEach((imgEl) => {
-      const srcAttr = imgEl.getAttribute('src') || imgEl.getAttribute('xlink:href') || imgEl.getAttribute('href');
-      if (srcAttr) {
-        const resolved = resolveZipPath(item.href, decodeURIComponent(srcAttr));
-        const blobUrl = assetUrlMap.get(resolved);
-        if (blobUrl) {
-          imgEl.setAttribute('src', blobUrl);
-        }
+      const srcAttr =
+        imgEl.getAttribute('src') ||
+        imgEl.getAttribute('xlink:href') ||
+        imgEl.getAttribute('href') ||
+        imgEl.getAttribute('data-src');
+      const resolvedUrl = lookupImageUrl(item.href, srcAttr);
+      if (resolvedUrl) {
+        imgEl.setAttribute('src', resolvedUrl);
       }
     });
 

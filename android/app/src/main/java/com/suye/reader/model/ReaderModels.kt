@@ -91,12 +91,14 @@ enum class BlockKind {
     HEADING_3,
     QUOTE,
     CODE,
+    IMAGE,
     BODY
 }
 
 data class DocumentBlock(
     val kind: BlockKind,
-    val text: String
+    val text: String,
+    val imagePath: String? = null
 )
 
 @Entity(tableName = "books")

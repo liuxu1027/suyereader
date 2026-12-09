@@ -3,10 +3,13 @@ package com.suye.reader.parser
 import android.content.Context
 import android.net.Uri
 import android.text.Html
+import com.suye.reader.model.BlockKind
 import com.suye.reader.model.DocumentFormat
 import com.suye.reader.model.DocumentSection
 import com.suye.reader.model.OutlineNode
 import com.suye.reader.model.ParsedBookContent
+import java.io.File
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.Charset
@@ -183,6 +186,22 @@ object MobiParser {
         return record.copyOfRange(0, end)
     }
 
+    private fun detectImageExt(bytes: ByteArray): String? {
+        if (bytes.size < 4) return null
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        val b2 = bytes[2].toInt() and 0xFF
+        val b3 = bytes[3].toInt() and 0xFF
+        return when {
+            b0 == 0xFF && b1 == 0xD8 -> "jpg"
+            b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47 -> "png"
+            b0 == 0x47 && b1 == 0x49 && b2 == 0x46 -> "gif"
+            b0 == 0x42 && b1 == 0x4D -> "bmp"
+            bytes.size >= 12 && b0 == 0x52 && b1 == 0x49 && (bytes[8].toInt() and 0xFF) == 0x57 && (bytes[9].toInt() and 0xFF) == 0x45 -> "webp"
+            else -> null
+        }
+    }
+
     private data class HeaderInfo(
         val headerIndex: Int,
         val compression: Int,
@@ -190,6 +209,7 @@ object MobiParser {
         val charset: Charset,
         val title: String,
         val author: String,
+        val firstImageIndex: Int,
         val huffOffset: Int,
         val huffCount: Int,
         val extraFlags: Int,
@@ -233,6 +253,8 @@ object MobiParser {
 
             var title = fallbackTitle
             var author = fallbackAuthor
+            val firstImageRaw = if (hasMobi && rec0.size >= 112) rBuf.getInt(108).toLong() and 0xFFFFFFFFL else 0xFFFFFFFFL
+            val firstImageIndex = if (firstImageRaw in 1L until records.size.toLong()) firstImageRaw.toInt() else -1
             val huffOffset = if (hasMobi && rec0.size >= 116) rBuf.getInt(112) else 0
             val huffCount = if (hasMobi && rec0.size >= 120) rBuf.getInt(116) else 0
             val exthFlags = if (hasMobi && rec0.size >= 132) rBuf.getInt(128) else 0
@@ -273,16 +295,19 @@ object MobiParser {
                 }
             }
 
-            return HeaderInfo(idx, compression, textCount, charset, title, author, huffOffset, huffCount, extraFlags, kf8Boundary)
+            return HeaderInfo(idx, compression, textCount, charset, title, author, firstImageIndex, huffOffset, huffCount, extraFlags, kf8Boundary)
         }
 
         var header = parseHeaderAt(0)
+        val primaryFirstImageIndex = header.firstImageIndex
         if (header.kf8Boundary in 1 until records.size &&
             records[header.kf8Boundary].size >= 32 &&
             String(records[header.kf8Boundary].copyOfRange(16, 20), Charsets.US_ASCII) == "MOBI"
         ) {
             runCatching { parseHeaderAt(header.kf8Boundary) }.getOrNull()?.let { kf8 ->
-                if (kf8.textRecordCount > 0) header = kf8
+                if (kf8.textRecordCount > 0) {
+                    header = if (kf8.firstImageIndex > 0) kf8 else kf8.copy(firstImageIndex = primaryFirstImageIndex)
+                }
             }
         }
 
@@ -306,19 +331,62 @@ object MobiParser {
             for (b in unpacked) allBytes.add(b)
         }
 
+        val imgDir = File(context.cacheDir, "mobi_imgs_${System.currentTimeMillis()}").apply { mkdirs() }
+        val mobiImageMap = mutableMapOf<Int, String>()
+        if (header.firstImageIndex in 1 until records.size) {
+            var imgCounter = 1
+            for (idx in header.firstImageIndex until records.size) {
+                val rec = records[idx]
+                val ext = detectImageExt(rec)
+                if (ext != null) {
+                    val outFile = File(imgDir, "mobi_${imgCounter}.$ext")
+                    runCatching { FileOutputStream(outFile).use { it.write(rec) } }
+                    mobiImageMap[imgCounter] = outFile.absolutePath
+                    imgCounter++
+                } else if (rec.size >= 4 && String(rec.copyOfRange(0, 4), Charsets.US_ASCII) == "FLIS") {
+                    break
+                } else {
+                    imgCounter++
+                }
+            }
+        }
+
         val rawHtml = String(allBytes.toByteArray(), header.charset)
+            .replace(Regex("(?is)<img([^>]*?)recindex=[\"']?(\\d+)[\"']?([^>]*)>")) { match ->
+                val recIdx = match.groupValues[2].toIntOrNull() ?: -1
+                val before = match.groupValues[1].replace(Regex("(?is)\\bsrc\\s*=\\s*[\"'][^\"']*[\"']"), "")
+                val after = match.groupValues[3].replace(Regex("(?is)\\bsrc\\s*=\\s*[\"'][^\"']*[\"']"), "")
+                val localPath = mobiImageMap[recIdx]
+                if (localPath != null) "<img$before src=\"suye-mobi://$recIdx\"$after>" else ""
+            }
+            .replace(Regex("(?is)kindle:embed:([0-9a-fA-F]+)(?:\\?[^\"'\\s>]*)?")) { match ->
+                val recIdx = match.groupValues[1].toIntOrNull(16) ?: -1
+                if (mobiImageMap.containsKey(recIdx)) "suye-mobi://$recIdx" else ""
+            }
+
         val rawParts = rawHtml.split(Regex("<mbp:pagebreak\\s*/?>", RegexOption.IGNORE_CASE))
             .filter { it.isNotBlank() }
             .ifEmpty { listOf(rawHtml) }
 
+        val dataCounter = intArrayOf(0)
         val sections = mutableListOf<DocumentSection>()
         for (part in rawParts) {
-            val (blocks, paras) = DocumentParser.extractHtmlBlocks(part)
+            val (blocks, paras) = DocumentParser.extractHtmlBlocks(part) { src ->
+                when {
+                    src.startsWith("suye-mobi://") -> {
+                        val idx = src.removePrefix("suye-mobi://").toIntOrNull()
+                        idx?.let { mobiImageMap[it] }
+                    }
+                    src.startsWith("data:image/", ignoreCase = true) -> {
+                        DocumentParser.saveDataUriImage(src, imgDir, dataCounter)
+                    }
+                    else -> null
+                }
+            }
             val plain = paras.joinToString("\n\n")
-            if (plain.isEmpty()) continue
+            if (plain.isEmpty() && blocks.none { it.kind == BlockKind.IMAGE }) continue
             val secTitle = blocks.firstOrNull {
-                it.kind == com.suye.reader.model.BlockKind.HEADING_1 ||
-                    it.kind == com.suye.reader.model.BlockKind.HEADING_2
+                it.kind == BlockKind.HEADING_1 || it.kind == BlockKind.HEADING_2
             }?.text?.take(42) ?: paras.firstOrNull()?.take(36) ?: "第 ${sections.size + 1} 节"
             sections.add(
                 DocumentSection(
@@ -344,7 +412,8 @@ object MobiParser {
             author = header.author,
             outline = outline,
             sections = sections,
-            plainChunks = sections.map { it.title to it.plainText }
+            plainChunks = sections.map { it.title to it.plainText },
+            cleanup = { runCatching { imgDir.deleteRecursively() } }
         )
     }
 }

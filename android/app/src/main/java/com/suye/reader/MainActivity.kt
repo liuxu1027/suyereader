@@ -10,7 +10,9 @@ import android.os.IBinder
 import android.provider.OpenableColumns
 import android.view.KeyEvent
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -23,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -131,6 +134,7 @@ class MainActivity : ComponentActivity() {
                 val openedContent = parsedContent
 
                 if (isLoadingDoc) {
+                    BackHandler(enabled = true) {}
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator()
                     }
@@ -256,6 +260,20 @@ class MainActivity : ComponentActivity() {
                         }
                     )
                 } else {
+                    var lastHomeBackAt by remember { mutableLongStateOf(0L) }
+                    BackHandler(enabled = openErrorMessage == null) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastHomeBackAt <= 2000L) {
+                            finish()
+                        } else {
+                            lastHomeBackAt = now
+                            Toast.makeText(
+                                this@MainActivity,
+                                "再按一次退出素页阅览",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
                     BookshelfScreen(
                         books = books,
                         currentTheme = settings.theme,

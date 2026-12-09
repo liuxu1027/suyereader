@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AndroidBuildModal } from './components/AndroidBuildModal';
 import { BookshelfView } from './components/BookshelfView';
 import { ReaderView } from './components/ReaderView';
@@ -38,6 +38,14 @@ export default function App() {
   const [isOpening, setIsOpening] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [androidModalOpen, setAndroidModalOpen] = useState(false);
+
+  const activeBookRef = useRef<BookRecord | null>(null);
+  activeBookRef.current = activeBook;
+  const parsedDocRef = useRef<ParsedDocument | null>(null);
+  parsedDocRef.current = parsedDoc;
+  const androidModalOpenRef = useRef(false);
+  androidModalOpenRef.current = androidModalOpen;
+  const readerBackHandlerRef = useRef<(() => boolean) | null>(null);
 
   // Sync theme attributes to <html>
   useEffect(() => {
@@ -88,6 +96,9 @@ export default function App() {
       });
       setAnnotations(bookAnnotations);
       setActiveBook(book);
+      if (window.history.state?.suyeView !== 'reader') {
+        window.history.pushState({ suyeView: 'reader' }, '');
+      }
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : '文档解析失败，请检查文件是否损坏。'
@@ -96,6 +107,40 @@ export default function App() {
       setIsOpening(false);
     }
   }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (androidModalOpenRef.current) {
+        setAndroidModalOpen(false);
+        return;
+      }
+      if (activeBookRef.current && parsedDocRef.current) {
+        const consumed = readerBackHandlerRef.current?.() ?? false;
+        if (consumed) {
+          window.history.pushState({ suyeView: 'reader' }, '');
+          return;
+        }
+        parsedDocRef.current.cleanup?.();
+        setParsedDoc(null);
+        setActiveBook(null);
+        refreshBooks();
+      }
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && androidModalOpenRef.current) {
+        e.preventDefault();
+        setAndroidModalOpen(false);
+      }
+    };
+
+    window.addEventListener('popstate', onPopState);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [refreshBooks]);
 
   const handleImportFiles = useCallback(
     async (fileList: FileList | File[]) => {
@@ -237,10 +282,16 @@ export default function App() {
         parsed={parsedDoc}
         annotations={annotations}
         settings={settings}
+        onRegisterBackHandler={(fn) => {
+          readerBackHandlerRef.current = fn;
+        }}
         onBack={() => {
           parsedDoc.cleanup?.();
           setParsedDoc(null);
           setActiveBook(null);
+          if (window.history.state?.suyeView === 'reader') {
+            window.history.replaceState({ suyeView: 'home' }, '');
+          }
           refreshBooks();
         }}
         onSettingsChange={handleSettingsChange}
