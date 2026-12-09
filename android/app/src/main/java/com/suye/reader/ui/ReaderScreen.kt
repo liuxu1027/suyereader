@@ -17,7 +17,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGesture
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -440,7 +440,7 @@ fun ReaderScreen(
             }
 
             // Edge-swipe zones: left edge adjusts brightness, right edge adjusts font size.
-            // detectVerticalDragGesture only claims the gesture once vertical touch slop
+            // detectVerticalDragGestures only claims the gesture once vertical touch slop
             // is passed, so taps (page turn) and horizontal swipes still reach the
             // canvas and the top/bottom bars (which sit above these strips) untouched.
             // 240dp of drag covers the whole range (brightness 0.3..1.0, font size
@@ -452,7 +452,7 @@ fun ReaderScreen(
                         .fillMaxHeight()
                         .width(48.dp)
                         .pointerInput(Unit) {
-                            detectVerticalDragGesture(
+                            detectVerticalDragGestures(
                                 onDragStart = {
                                     dragBrightness = latestSettings.brightness
                                     edgeHint = "亮度 ${(dragBrightness * 100).roundToInt()}%"
@@ -475,7 +475,7 @@ fun ReaderScreen(
                         .fillMaxHeight()
                         .width(48.dp)
                         .pointerInput(Unit) {
-                            detectVerticalDragGesture(
+                            detectVerticalDragGestures(
                                 onDragStart = {
                                     dragFontSize = latestSettings.fontSizeSp
                                     edgeHint = "字号 ${dragFontSize.roundToInt()} sp"
