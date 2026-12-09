@@ -3,6 +3,7 @@ export interface TtsSentence {
   unitIndex: number;
   unitLabel: string;
   text: string;
+  charOffsetInUnit: number;
 }
 
 export function splitTextToSentences(
@@ -14,15 +15,22 @@ export function splitTextToSentences(
   for (const chunk of chunks) {
     const cleaned = chunk.text.replace(/\r\n/g, '\n').trim();
     if (!cleaned) continue;
+    let cursor = 0;
     const rawParts = cleaned
       .split(/(?<=[。！？；.!?\n])\s*/)
       .map((s) => s.trim())
       .filter((s) => s.length >= 2);
 
     for (const part of rawParts) {
+      const foundOffset = cleaned.indexOf(part, cursor);
+      const partOffset = foundOffset >= 0 ? foundOffset : cursor;
+      if (foundOffset >= 0) {
+        cursor = Math.min(cleaned.length, foundOffset + part.length);
+      }
       // Split overly long paragraphs for responsive speech synthesis & sentence stepping
       if (part.length > 180) {
         const subParts = part.match(/.{1,160}(?:[，,;；]|$)/g) || [part];
+        let subOffset = partOffset;
         for (const sub of subParts) {
           const trimmed = sub.trim();
           if (trimmed) {
@@ -31,8 +39,10 @@ export function splitTextToSentences(
               unitIndex: chunk.unitIndex,
               unitLabel: chunk.label,
               text: trimmed,
+              charOffsetInUnit: subOffset,
             });
           }
+          subOffset += sub.length;
         }
       } else {
         result.push({
@@ -40,6 +50,7 @@ export function splitTextToSentences(
           unitIndex: chunk.unitIndex,
           unitLabel: chunk.label,
           text: part,
+          charOffsetInUnit: partOffset,
         });
       }
     }

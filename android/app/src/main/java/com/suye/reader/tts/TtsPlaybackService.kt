@@ -38,7 +38,8 @@ import java.util.Locale
 data class TtsSentenceItem(
     val unitIndex: Int,
     val unitLabel: String,
-    val text: String
+    val text: String,
+    val charOffsetInUnit: Int = 0
 )
 
 class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
@@ -57,16 +58,41 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
             chunks.forEachIndexed { unitIdx, (label, text) ->
                 val cleaned = text.replace("\r\n", "\n").trim()
                 if (cleaned.isEmpty()) return@forEachIndexed
+                var cursor = 0
                 val parts = cleaned.split(Regex("(?<=[。！？；.!?\\n])\\s*"))
                     .map { it.trim() }
                     .filter { it.length >= 2 }
                 for (p in parts) {
+                    val foundPartOffset = cleaned.indexOf(p, startIndex = cursor)
+                    val partOffset = if (foundPartOffset >= 0) foundPartOffset else cursor
+                    if (foundPartOffset >= 0) {
+                        cursor = (foundPartOffset + p.length).coerceAtMost(cleaned.length)
+                    }
                     if (p.length > 180) {
+                        var subOffset = partOffset
                         p.chunked(160).forEach { sub ->
-                            if (sub.isNotBlank()) result.add(TtsSentenceItem(unitIdx, label, sub.trim()))
+                            val trimmed = sub.trim()
+                            if (trimmed.isNotEmpty()) {
+                                result.add(
+                                    TtsSentenceItem(
+                                        unitIndex = unitIdx,
+                                        unitLabel = label,
+                                        text = trimmed,
+                                        charOffsetInUnit = subOffset
+                                    )
+                                )
+                            }
+                            subOffset += sub.length
                         }
                     } else {
-                        result.add(TtsSentenceItem(unitIdx, label, p))
+                        result.add(
+                            TtsSentenceItem(
+                                unitIndex = unitIdx,
+                                unitLabel = label,
+                                text = p,
+                                charOffsetInUnit = partOffset
+                            )
+                        )
                     }
                 }
             }
@@ -149,7 +175,8 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
                                 currentSentenceIndex = nextIdx,
                                 currentUnitIndex = nextItem.unitIndex,
                                 currentUnitLabel = nextItem.unitLabel,
-                                currentSentenceText = nextItem.text
+                                currentSentenceText = nextItem.text,
+                                currentSentenceCharOffset = nextItem.charOffsetInUnit
                             )
                             updateMediaSessionAndNotification()
                             return@launch
@@ -164,7 +191,55 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
                 }
             })
             ttsReady = true
+            if (_state.value.isPlaying && queue.isNotEmpty()) {
+                speakAt(_state.value.currentSentenceIndex)
+            }
         }
+    }
+
+    private fun resolveStartIndex(
+        items: List<TtsSentenceItem>,
+        startUnitIndex: Int,
+        anchorText: String?,
+        anchorCharHint: Int
+    ): Int {
+        if (items.isEmpty()) return 0
+
+        val unitIndices = items.withIndex().filter { it.value.unitIndex == startUnitIndex }
+        if (unitIndices.isNotEmpty()) {
+            val cleanAnchor = anchorText?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+            if (cleanAnchor.length >= 2) {
+                val firstSentence = cleanAnchor
+                    .split(Regex("(?<=[。！？；.!?\\n])\\s*"))
+                    .firstOrNull { it.trim().length >= 2 }
+                    ?.trim()
+                    ?: cleanAnchor
+                val probeLong = firstSentence.take(24)
+                val probeShort = firstSentence.take(12)
+
+                val matchedIndices = unitIndices.filter { (_, item) ->
+                    val normItem = item.text.replace(Regex("\\s+"), " ")
+                    normItem.contains(probeLong, ignoreCase = true) ||
+                        normItem.contains(probeShort, ignoreCase = true) ||
+                        (normItem.length >= 4 && firstSentence.contains(normItem.take(16), ignoreCase = true))
+                }
+                if (matchedIndices.isNotEmpty()) {
+                    return if (anchorCharHint >= 0) {
+                        matchedIndices.minByOrNull { kotlin.math.abs(it.value.charOffsetInUnit - anchorCharHint) }?.index
+                            ?: matchedIndices.first().index
+                    } else {
+                        matchedIndices.first().index
+                    }
+                }
+            }
+            if (anchorCharHint > 0) {
+                val byOffset = unitIndices.firstOrNull { it.value.charOffsetInUnit >= anchorCharHint }
+                if (byOffset != null) return byOffset.index
+            }
+            return unitIndices.first().index
+        }
+
+        return items.indexOfFirst { it.unitIndex >= startUnitIndex }.coerceAtLeast(0)
     }
 
     fun loadBookQueue(
@@ -172,20 +247,15 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
         bookTitle: String,
         items: List<TtsSentenceItem>,
         startUnitIndex: Int,
+        anchorText: String? = null,
+        anchorCharHint: Int = -1,
+        autoPlay: Boolean = true,
         rate: Float,
         pitch: Float,
         stopAfterChapter: Boolean
     ) {
-        if (_state.value.bookId == bookId && queue.isNotEmpty()) {
-            _state.value = _state.value.copy(
-                speechRate = rate,
-                pitch = pitch,
-                stopAfterChapter = stopAfterChapter
-            )
-            return
-        }
         queue = items
-        val startIdx = items.indexOfFirst { it.unitIndex >= startUnitIndex }.coerceAtLeast(0)
+        val startIdx = resolveStartIndex(items, startUnitIndex, anchorText, anchorCharHint)
         val first = items.getOrNull(startIdx)
         _state.value = _state.value.copy(
             isPlaying = false,
@@ -196,10 +266,14 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
             currentUnitIndex = first?.unitIndex ?: 0,
             currentUnitLabel = first?.unitLabel ?: "",
             currentSentenceText = first?.text ?: "",
+            currentSentenceCharOffset = first?.charOffsetInUnit ?: 0,
             speechRate = rate,
             pitch = pitch,
             stopAfterChapter = stopAfterChapter
         )
+        if (autoPlay && items.isNotEmpty()) {
+            resumeOrPlay()
+        }
     }
 
     fun resumeOrPlay() {
@@ -216,7 +290,8 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
             currentSentenceIndex = index,
             currentUnitIndex = item.unitIndex,
             currentUnitLabel = item.unitLabel,
-            currentSentenceText = item.text
+            currentSentenceText = item.text,
+            currentSentenceCharOffset = item.charOffsetInUnit
         )
         if (ttsReady) {
             tts?.setSpeechRate(_state.value.speechRate.coerceIn(0.5f, 2.2f))
@@ -262,7 +337,8 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
             currentSentenceIndex = index,
             currentUnitIndex = item.unitIndex,
             currentUnitLabel = item.unitLabel,
-            currentSentenceText = item.text
+            currentSentenceText = item.text,
+            currentSentenceCharOffset = item.charOffsetInUnit
         )
         updateMediaSessionAndNotification()
     }

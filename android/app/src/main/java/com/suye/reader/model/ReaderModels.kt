@@ -195,6 +195,7 @@ data class TtsPlaybackState(
     val currentUnitIndex: Int = 0,
     val currentUnitLabel: String = "",
     val currentSentenceText: String = "",
+    val currentSentenceCharOffset: Int = 0,
     val speechRate: Float = 1.0f,
     val pitch: Float = 1.0f,
     val sleepRemainingSeconds: Int = 0,

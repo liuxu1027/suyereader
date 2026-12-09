@@ -10,6 +10,7 @@ import {
   Search,
   SlidersHorizontal,
   Trash2,
+  Volume2,
   X,
 } from 'lucide-react';
 import { formatLabel } from '../lib/formatParsers';
@@ -136,7 +137,7 @@ export function ReaderView({
     [book.id, book.progress, onProgressUpdate, totalUnits]
   );
 
-  // Track vertical scroll ratio for single-unit scrollable prose/code
+  // Track vertical scroll ratio & visible chapter for scrollable prose/code
   useEffect(() => {
     let timer: number | undefined;
     const handleScroll = () => {
@@ -152,6 +153,31 @@ export function ReaderView({
             progress: Math.max(5, Math.round(ratio * 100)),
             lastReadAt: Date.now(),
           });
+        } else if (
+          settingsRef.current.pageLayout === 'scroll' &&
+          contentAreaRef.current &&
+          !ttsPlayingRef.current
+        ) {
+          const sections = contentAreaRef.current.querySelectorAll<HTMLElement>('section[data-unit-index]');
+          let visibleUnit = currentUnitIndex;
+          for (const sec of sections) {
+            const rect = sec.getBoundingClientRect();
+            if (rect.top <= 120 && rect.bottom > 80) {
+              const idx = Number(sec.getAttribute('data-unit-index'));
+              if (!Number.isNaN(idx)) visibleUnit = idx;
+            }
+          }
+          if (visibleUnit !== currentUnitIndex) {
+            setCurrentUnitIndex(visibleUnit);
+            const pct = Math.min(100, Math.round(((visibleUnit + 1) / totalUnits) * 100));
+            onProgressUpdate(book.id, {
+              currentUnitIndex: visibleUnit,
+              scrollRatio: 0,
+              totalUnits,
+              progress: pct,
+              lastReadAt: Date.now(),
+            });
+          }
         }
       }, 350);
     };
@@ -349,6 +375,11 @@ export function ReaderView({
     setNoteComposer(null);
   };
 
+  const currentUnitIndexRef = useRef(currentUnitIndex);
+  currentUnitIndexRef.current = currentUnitIndex;
+  const reportProgressRef = useRef(reportProgress);
+  reportProgressRef.current = reportProgress;
+
   // TTS Playback Loop
   const speakAt = useCallback(
     (idx: number) => {
@@ -359,9 +390,9 @@ export function ReaderView({
       }
       const target = sentences[idx];
       setTtsSentenceIdx(idx);
-      if (target.unitIndex !== currentUnitIndex) {
+      if (target.unitIndex !== currentUnitIndexRef.current) {
         setCurrentUnitIndex(target.unitIndex);
-        reportProgress(target.unitIndex, 0);
+        reportProgressRef.current(target.unitIndex, 0);
       }
 
       speakSentenceWeb(
@@ -394,8 +425,111 @@ export function ReaderView({
         }
       );
     },
-    [currentUnitIndex, reportProgress, sentences]
+    [sentences]
   );
+
+  const findSentenceForAnchor = useCallback(
+    (unitIndex: number, anchorText: string, charHint = -1): number => {
+      if (sentences.length === 0) return 0;
+      const unitSentences = sentences.filter((s) => s.unitIndex === unitIndex);
+      if (unitSentences.length > 0) {
+        const cleanAnchor = anchorText.replace(/\s+/g, ' ').trim();
+        if (cleanAnchor.length >= 2) {
+          const firstSentence =
+            cleanAnchor
+              .split(/(?<=[。！？；.!?\n])\s*/)
+              .find((part) => part.trim().length >= 2)
+              ?.trim() || cleanAnchor;
+          const probeLong = firstSentence.slice(0, 24).toLowerCase();
+          const probeShort = firstSentence.slice(0, 12).toLowerCase();
+          const firstLower = firstSentence.toLowerCase();
+
+          const matches = unitSentences.filter((s) => {
+            const norm = s.text.replace(/\s+/g, ' ').toLowerCase();
+            return (
+              norm.includes(probeLong) ||
+              norm.includes(probeShort) ||
+              (norm.length >= 4 && firstLower.includes(norm.slice(0, 16)))
+            );
+          });
+          if (matches.length > 0) {
+            if (charHint >= 0) {
+              let best = matches[0];
+              let bestDist = Math.abs(best.charOffsetInUnit - charHint);
+              for (const m of matches) {
+                const dist = Math.abs(m.charOffsetInUnit - charHint);
+                if (dist < bestDist) {
+                  best = m;
+                  bestDist = dist;
+                }
+              }
+              return best.index;
+            }
+            return matches[0].index;
+          }
+        }
+        if (charHint > 0) {
+          const byOffset = unitSentences.find((s) => s.charOffsetInUnit >= charHint);
+          if (byOffset) return byOffset.index;
+        }
+        return unitSentences[0].index;
+      }
+      const fallback = sentences.findIndex((s) => s.unitIndex >= unitIndex);
+      return fallback >= 0 ? fallback : 0;
+    },
+    [sentences]
+  );
+
+  const findVisibleSentenceStartIndex = useCallback((): number => {
+    if (sentences.length === 0) return 0;
+    const container = contentAreaRef.current;
+    if (!container) {
+      const idx = sentences.findIndex((s) => s.unitIndex >= currentUnitIndexRef.current);
+      return idx >= 0 ? idx : 0;
+    }
+
+    const blocks = container.querySelectorAll<HTMLElement>(
+      'section[data-unit-index] p, section[data-unit-index] h1, section[data-unit-index] h2, section[data-unit-index] h3, section[data-unit-index] h4, section[data-unit-index] blockquote, section[data-unit-index] li, section[data-unit-index] pre'
+    );
+
+    const visibleBlock = Array.from(blocks).find((el) => {
+      const text = (el.textContent || '').trim();
+      if (text.length < 2) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.bottom > 72 && rect.top < window.innerHeight;
+    });
+
+    if (visibleBlock) {
+      const secEl = visibleBlock.closest('section[data-unit-index]');
+      const unitAttr = secEl?.getAttribute('data-unit-index');
+      const unitIdx = unitAttr ? Number(unitAttr) : currentUnitIndexRef.current;
+      const resolvedUnit = Number.isNaN(unitIdx) ? currentUnitIndexRef.current : unitIdx;
+
+      let charHint = 0;
+      if (secEl) {
+        const secBlocks = Array.from(
+          secEl.querySelectorAll<HTMLElement>('p, h1, h2, h3, h4, blockquote, li, pre')
+        );
+        for (const blk of secBlocks) {
+          if (blk === visibleBlock) break;
+          charHint += (blk.textContent || '').trim().length + 2;
+        }
+      }
+      return findSentenceForAnchor(resolvedUnit, visibleBlock.textContent || '', charHint);
+    }
+
+    const idx = sentences.findIndex((s) => s.unitIndex >= currentUnitIndexRef.current);
+    return idx >= 0 ? idx : 0;
+  }, [findSentenceForAnchor, sentences]);
+
+  const openAndPlayTtsFromCurrentView = useCallback(() => {
+    const startIdx = findVisibleSentenceStartIndex();
+    setTtsOpen(true);
+    setTypographyOpen(false);
+    ttsPlayingRef.current = true;
+    setTtsPlaying(true);
+    speakAt(startIdx);
+  }, [findVisibleSentenceStartIndex, speakAt]);
 
   const toggleTtsPlay = () => {
     if (ttsPlaying) {
@@ -406,8 +540,7 @@ export function ReaderView({
       let startIdx = ttsSentenceIdx;
       const currentTarget = sentences[startIdx];
       if (!currentTarget || currentTarget.unitIndex !== currentUnitIndex) {
-        const found = sentences.findIndex((s) => s.unitIndex >= currentUnitIndex);
-        startIdx = found >= 0 ? found : 0;
+        startIdx = findVisibleSentenceStartIndex();
       }
       ttsPlayingRef.current = true;
       setTtsPlaying(true);
@@ -422,6 +555,21 @@ export function ReaderView({
       speakAt(next);
     }
   };
+
+  // Auto-scroll currently spoken sentence into comfortable viewport band
+  useEffect(() => {
+    if (!ttsPlaying || !ttsOpen) return;
+    const timer = window.setTimeout(() => {
+      const activeEl = contentAreaRef.current?.querySelector('.reader-tts-active');
+      if (activeEl instanceof HTMLElement) {
+        const rect = activeEl.getBoundingClientRect();
+        if (rect.top < 76 || rect.bottom > window.innerHeight - 150) {
+          activeEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      }
+    }, 70);
+    return () => window.clearTimeout(timer);
+  }, [ttsPlaying, ttsOpen, ttsSentenceIdx, currentUnitIndex]);
 
   // Sleep Timer Effect
   useEffect(() => {
@@ -504,8 +652,14 @@ export function ReaderView({
             <button
               type="button"
               onClick={() => {
-                setTtsOpen((v) => !v);
-                setTypographyOpen(false);
+                if (ttsOpen) {
+                  ttsPlayingRef.current = false;
+                  setTtsPlaying(false);
+                  stopWebTts();
+                  setTtsOpen(false);
+                } else {
+                  openAndPlayTtsFromCurrentView();
+                }
               }}
               className={`min-h-[44px] px-2.5 sm:px-3 rounded-lg flex items-center gap-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 ttsOpen || ttsPlaying
@@ -648,7 +802,7 @@ export function ReaderView({
           </button>
           <button
             type="button"
-            onClick={() => setTtsOpen(true)}
+            onClick={openAndPlayTtsFromCurrentView}
             className="flex flex-col items-center justify-center text-[11px] text-[var(--paper-muted)]"
           >
             <Headphones className="w-4 h-4 mb-0.5" />
@@ -691,6 +845,26 @@ export function ReaderView({
           >
             <MessageSquarePlus className="w-3.5 h-3.5" />
             记笔记
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const targetIdx = findSentenceForAnchor(
+                selectionPopup.unitIndex,
+                selectionPopup.text
+              );
+              window.getSelection()?.removeAllRanges();
+              setSelectionPopup(null);
+              setTtsOpen(true);
+              setTypographyOpen(false);
+              ttsPlayingRef.current = true;
+              setTtsPlaying(true);
+              speakAt(targetIdx);
+            }}
+            className="min-h-[34px] px-2.5 rounded-lg text-xs font-medium text-[var(--paper-ink)] hover:bg-[var(--paper-surface)] flex items-center gap-1 whitespace-nowrap"
+          >
+            <Volume2 className="w-3.5 h-3.5" />
+            朗读
           </button>
         </div>
       )}

@@ -47,12 +47,18 @@ function injectHighlightsIntoHtml(
     }
   }
   if (activeTtsText && activeTtsText.trim().length >= 3) {
-    const snippet = activeTtsText.trim().slice(0, 60);
-    try {
-      const ttsPattern = new RegExp(`(?![^<]*>)(${escapeRegExp(snippet)})`, 'i');
-      output = output.replace(ttsPattern, `<span class="reader-tts-active">$1</span>`);
-    } catch {
-      // ignore
+    const trimmed = activeTtsText.trim();
+    const probes = [trimmed.slice(0, 48), trimmed.slice(0, 18)].filter((p) => p.length >= 3);
+    for (const snippet of probes) {
+      try {
+        const ttsPattern = new RegExp(`(?![^<]*>)(${escapeRegExp(snippet)})`, 'i');
+        if (ttsPattern.test(output)) {
+          output = output.replace(ttsPattern, `<span class="reader-tts-active">$1</span>`);
+          break;
+        }
+      } catch {
+        // ignore
+      }
     }
   }
   return output;

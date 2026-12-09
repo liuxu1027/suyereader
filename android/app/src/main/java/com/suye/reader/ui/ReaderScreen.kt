@@ -185,7 +185,15 @@ private data class ReaderPageSlice(
     val sectionTitle: String,
     val blocks: List<DocumentBlock>,
     val pageInSection: Int,
-    val sectionTotalPages: Int
+    val sectionTotalPages: Int,
+    val startCharOffset: Int = 0,
+    val endCharOffset: Int = 0
+)
+
+private data class VisibleTtsAnchor(
+    val unitIndex: Int = 0,
+    val anchorText: String? = null,
+    val charOffsetHint: Int = -1
 )
 
 private data class NoteComposerState(
@@ -212,7 +220,7 @@ fun ReaderScreen(
     onAddHighlightOrNote: (unitIndex: Int, unitLabel: String, quote: String, note: String?, colorKey: String) -> Unit,
     onUpdateAnnotation: (id: String, note: String?, colorKey: String) -> Unit,
     onDeleteAnnotation: (String) -> Unit,
-    onOpenTts: (startUnitIndex: Int) -> Unit,
+    onOpenTts: (startUnitIndex: Int, anchorText: String?, charHint: Int, autoPlay: Boolean) -> Unit,
     onTtsPlayPause: () -> Unit,
     onTtsPrev: () -> Unit,
     onTtsNext: () -> Unit,
@@ -238,6 +246,9 @@ fun ReaderScreen(
 
     var currentUnitIndex by remember(book.id) {
         mutableIntStateOf(book.currentUnitIndex.coerceIn(0, (totalUnits - 1).coerceAtLeast(0)))
+    }
+    var visibleTtsAnchor by remember(book.id) {
+        mutableStateOf(VisibleTtsAnchor(unitIndex = currentUnitIndex))
     }
 
     // Immersive reading bars visibility (default true on non-prose sheets/code, false/toggleable on books)
@@ -290,6 +301,21 @@ fun ReaderScreen(
 
     LaunchedEffect(currentUnitIndex) {
         onProgressChange(currentUnitIndex, totalUnits)
+    }
+
+    LaunchedEffect(currentUnitIndex, isProseFormat) {
+        if (!isProseFormat) {
+            visibleTtsAnchor = VisibleTtsAnchor(unitIndex = currentUnitIndex)
+        }
+    }
+
+    LaunchedEffect(ttsState.isPlaying, ttsState.currentUnitIndex, ttsState.bookId, isProseFormat) {
+        if (!isProseFormat && ttsState.isPlaying && ttsState.bookId == book.id) {
+            val targetUnit = ttsState.currentUnitIndex.coerceIn(0, (totalUnits - 1).coerceAtLeast(0))
+            if (currentUnitIndex != targetUnit) {
+                currentUnitIndex = targetUnit
+            }
+        }
     }
 
     // Volume-key page turn support
@@ -395,6 +421,7 @@ fun ReaderScreen(
 
                         else -> {
                             ProseReaderCanvas(
+                                bookId = book.id,
                                 content = content,
                                 annotations = annotations,
                                 settings = settings,
@@ -403,6 +430,7 @@ fun ReaderScreen(
                                 pageTurnNonce = pageTurnNonce,
                                 pendingStep = pendingPageTurnStep,
                                 onUnitChanged = { currentUnitIndex = it },
+                                onVisibleAnchorChanged = { visibleTtsAnchor = it },
                                 onTapZone = { globalX -> triggerEdgeTap(globalX) },
                                 onParagraphQuickNote = { unitIdx, quote ->
                                     noteComposer = NoteComposerState(
@@ -669,8 +697,14 @@ fun ReaderScreen(
                                 active = ttsState.isPlaying || showTtsBar,
                                 paper = paper,
                                 onClick = {
+                                    showBars = false
                                     showTtsBar = true
-                                    onOpenTts(currentUnitIndex)
+                                    onOpenTts(
+                                        visibleTtsAnchor.unitIndex,
+                                        visibleTtsAnchor.anchorText,
+                                        visibleTtsAnchor.charOffsetHint,
+                                        true
+                                    )
                                 }
                             )
                             DockActionItem(
@@ -782,9 +816,22 @@ fun ReaderScreen(
                             label = "朗读",
                             paper = paper,
                             onClick = {
+                                selPayload.onCopyRequested?.invoke()
+                                val copied = clipboardManager.getText()?.text?.trim().orEmpty()
                                 customToolbar.hide()
+                                showBars = false
                                 showTtsBar = true
-                                onOpenTts(currentUnitIndex)
+                                val hint = if (visibleTtsAnchor.unitIndex == currentUnitIndex) visibleTtsAnchor.charOffsetHint else 0
+                                if (copied.isNotEmpty()) {
+                                    onOpenTts(currentUnitIndex, copied, hint, true)
+                                } else {
+                                    onOpenTts(
+                                        visibleTtsAnchor.unitIndex,
+                                        visibleTtsAnchor.anchorText,
+                                        visibleTtsAnchor.charOffsetHint,
+                                        true
+                                    )
+                                }
                             }
                         )
 
@@ -1451,6 +1498,7 @@ private fun SelectionActionPill(
 
 @Composable
 private fun ProseReaderCanvas(
+    bookId: String,
     content: ParsedBookContent,
     annotations: List<AnnotationEntity>,
     settings: ReaderSettings,
@@ -1459,6 +1507,7 @@ private fun ProseReaderCanvas(
     pageTurnNonce: Int,
     pendingStep: Int,
     onUnitChanged: (Int) -> Unit,
+    onVisibleAnchorChanged: (VisibleTtsAnchor) -> Unit,
     onTapZone: (globalX: Float) -> Unit,
     onParagraphQuickNote: (unitIndex: Int, quote: String) -> Unit,
     onEditExistingAnnotation: (AnnotationEntity) -> Unit
@@ -1507,11 +1556,19 @@ private fun ProseReaderCanvas(
                 pages.indexOfFirst { it.sectionIndex >= currentUnitIndex }.coerceAtLeast(0)
             }
             val pagerState = rememberPagerState(initialPage = initialPage) { pages.size.coerceAtLeast(1) }
+            var lastPaginatedCharOffset by remember(bookId) { mutableIntStateOf(0) }
 
             // Re-align page when pagination geometry changes (e.g. font size or margins adjusted)
             LaunchedEffect(pages) {
-                val targetPage = pages.indexOfFirst { it.sectionIndex >= currentUnitIndex }
-                    .coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+                val secPages = pages.withIndex().filter { it.value.sectionIndex == currentUnitIndex }
+                val targetPage = if (secPages.isNotEmpty() && lastPaginatedCharOffset > 0) {
+                    secPages.firstOrNull {
+                        lastPaginatedCharOffset in it.value.startCharOffset..it.value.endCharOffset
+                    }?.index ?: secPages.first().index
+                } else {
+                    pages.indexOfFirst { it.sectionIndex >= currentUnitIndex }
+                        .coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+                }
                 if (pagerState.currentPage != targetPage) {
                     pagerState.scrollToPage(targetPage)
                 }
@@ -1532,6 +1589,51 @@ private fun ProseReaderCanvas(
                 val secIdx = pages.getOrNull(pagerState.currentPage)?.sectionIndex ?: 0
                 if (secIdx != currentUnitIndex) {
                     onUnitChanged(secIdx)
+                }
+            }
+
+            // Keep track of currently visible page anchor for TTS start
+            LaunchedEffect(pagerState.currentPage, pages) {
+                val slice = pages.getOrNull(pagerState.currentPage) ?: return@LaunchedEffect
+                lastPaginatedCharOffset = slice.startCharOffset
+                val anchorText = slice.blocks.firstOrNull { it.text.isNotBlank() }?.text
+                onVisibleAnchorChanged(
+                    VisibleTtsAnchor(
+                        unitIndex = slice.sectionIndex,
+                        anchorText = anchorText,
+                        charOffsetHint = slice.startCharOffset
+                    )
+                )
+            }
+
+            // Auto-turn page while TTS playback advances
+            LaunchedEffect(
+                ttsState.isPlaying,
+                ttsState.currentSentenceIndex,
+                ttsState.currentUnitIndex,
+                ttsState.currentSentenceCharOffset,
+                pages
+            ) {
+                if (!ttsState.isPlaying || ttsState.bookId != bookId || pages.isEmpty()) return@LaunchedEffect
+                val secPages = pages.withIndex().filter { it.value.sectionIndex == ttsState.currentUnitIndex }
+                val targetPage = if (secPages.isNotEmpty()) {
+                    val snippet = ttsState.currentSentenceText.take(18)
+                    val textMatch = if (snippet.length >= 2) {
+                        secPages.filter { (_, slice) ->
+                            slice.blocks.any { it.text.contains(snippet, ignoreCase = true) }
+                        }.minByOrNull { (_, slice) ->
+                            kotlin.math.abs(slice.startCharOffset - ttsState.currentSentenceCharOffset)
+                        }?.index
+                    } else null
+                    val offsetMatch = secPages.firstOrNull {
+                        ttsState.currentSentenceCharOffset in it.value.startCharOffset..it.value.endCharOffset
+                    }?.index
+                    textMatch ?: offsetMatch ?: secPages.first().index
+                } else {
+                    pages.indexOfFirst { it.sectionIndex >= ttsState.currentUnitIndex }.coerceAtLeast(0)
+                }
+                if (targetPage in pages.indices && pagerState.currentPage != targetPage) {
+                    pagerState.animateScrollToPage(targetPage)
                 }
             }
 
@@ -1623,9 +1725,82 @@ private fun ProseReaderCanvas(
         // Continuous Scroll Mode
         val listState = rememberLazyListState()
         val section = content.sections.getOrNull(currentUnitIndex)
+        val blockOffsets = remember(section) {
+            if (section == null) {
+                emptyList()
+            } else {
+                val rawPlain = section.plainText
+                var cursor = 0
+                section.blocks.map { blk ->
+                    val probe = blk.text.take(24)
+                    val found = if (probe.isNotEmpty()) rawPlain.indexOf(probe, startIndex = cursor) else -1
+                    val start = if (found >= 0) found else cursor
+                    if (found >= 0) {
+                        cursor = (found + blk.text.length).coerceAtMost(rawPlain.length)
+                    } else {
+                        cursor += blk.text.length
+                    }
+                    start
+                }
+            }
+        }
 
         LaunchedEffect(currentUnitIndex) {
             listState.scrollToItem(0)
+        }
+
+        LaunchedEffect(listState.firstVisibleItemIndex, currentUnitIndex, section) {
+            val blocks = section?.blocks.orEmpty()
+            if (blocks.isEmpty()) {
+                onVisibleAnchorChanged(VisibleTtsAnchor(unitIndex = currentUnitIndex))
+            } else {
+                val bIdx = (listState.firstVisibleItemIndex - 1).coerceIn(0, blocks.lastIndex)
+                onVisibleAnchorChanged(
+                    VisibleTtsAnchor(
+                        unitIndex = currentUnitIndex,
+                        anchorText = blocks[bIdx].text,
+                        charOffsetHint = blockOffsets.getOrElse(bIdx) { 0 }
+                    )
+                )
+            }
+        }
+
+        // Auto-follow TTS playback in continuous scroll mode
+        LaunchedEffect(
+            ttsState.isPlaying,
+            ttsState.currentSentenceIndex,
+            ttsState.currentUnitIndex,
+            ttsState.currentSentenceCharOffset,
+            currentUnitIndex
+        ) {
+            if (!ttsState.isPlaying || ttsState.bookId != bookId) return@LaunchedEffect
+            if (ttsState.currentUnitIndex != currentUnitIndex) {
+                onUnitChanged(ttsState.currentUnitIndex)
+                return@LaunchedEffect
+            }
+            val blocks = section?.blocks.orEmpty()
+            if (blocks.isEmpty()) return@LaunchedEffect
+            val snippet = ttsState.currentSentenceText.take(18)
+            val matchedBlockIdx = if (snippet.length >= 2) {
+                blocks.withIndex()
+                    .filter { (_, blk) -> blk.text.contains(snippet, ignoreCase = true) }
+                    .minByOrNull { (idx, _) ->
+                        kotlin.math.abs(blockOffsets.getOrElse(idx) { 0 } - ttsState.currentSentenceCharOffset)
+                    }?.index
+            } else null
+            val fallbackBlockIdx = blockOffsets.indexOfLast { it <= ttsState.currentSentenceCharOffset }
+                .takeIf { it >= 0 }
+            val targetBlockIdx = matchedBlockIdx ?: fallbackBlockIdx ?: return@LaunchedEffect
+            val targetItemIdx = targetBlockIdx + 1
+            val visibleItems = listState.layoutInfo.visibleItemsInfo
+            val isComfortablyVisible = visibleItems.any { info ->
+                info.index == targetItemIdx &&
+                    info.offset >= 0 &&
+                    (info.offset + info.size) <= (listState.layoutInfo.viewportEndOffset - 120).coerceAtLeast(180)
+            }
+            if (!isComfortablyVisible) {
+                listState.animateScrollToItem(targetItemIdx)
+            }
         }
 
         LaunchedEffect(pageTurnNonce) {
@@ -1971,62 +2146,87 @@ private fun paginateSections(
 
     sections.forEachIndexed { sIdx, sec ->
         val sectionBlocks = sec.blocks.ifEmpty { listOf(DocumentBlock(BlockKind.BODY, sec.plainText)) }
-        val expandedBlocks = mutableListOf<DocumentBlock>()
+        val rawPlain = sec.plainText
+        var searchCursor = 0
+        val expandedBlocks = mutableListOf<Triple<DocumentBlock, Int, Int>>()
 
-        // Split oversized paragraphs so every slice fits comfortably inside a page
+        // Split oversized paragraphs while preserving exact char offsets in sec.plainText
         for (blk in sectionBlocks) {
+            val probe = blk.text.take(24)
+            val found = if (probe.isNotEmpty()) rawPlain.indexOf(probe, startIndex = searchCursor) else -1
+            val blkStart = if (found >= 0) found else searchCursor
+            if (found >= 0) {
+                searchCursor = (found + blk.text.length).coerceAtMost(rawPlain.length)
+            } else {
+                searchCursor += blk.text.length
+            }
+
             val h = estimateBlockHeight(blk)
             if (h <= availableHeightDp * 0.85f || blk.text.length < 180) {
-                expandedBlocks.add(blk)
+                expandedBlocks.add(Triple(blk, blkStart, blkStart + blk.text.length))
             } else {
                 val chunks = ceil(h / (availableHeightDp * 0.72f)).toInt().coerceAtLeast(2)
                 val chunkLen = (blk.text.length / chunks).coerceAtLeast(80)
                 var pos = 0
                 while (pos < blk.text.length) {
                     val end = (pos + chunkLen).coerceAtMost(blk.text.length)
-                    expandedBlocks.add(DocumentBlock(blk.kind, blk.text.substring(pos, end)))
+                    expandedBlocks.add(
+                        Triple(
+                            DocumentBlock(blk.kind, blk.text.substring(pos, end)),
+                            blkStart + pos,
+                            blkStart + end
+                        )
+                    )
                     pos = end
                 }
             }
         }
 
-        val secPages = mutableListOf<List<DocumentBlock>>()
+        val secPages = mutableListOf<Triple<List<DocumentBlock>, Int, Int>>()
         val currentBucket = mutableListOf<DocumentBlock>()
+        var bucketStartOffset = 0
+        var bucketEndOffset = 0
         var currentHeight = 0f
 
-        for (blk in expandedBlocks) {
+        for ((blk, startOff, endOff) in expandedBlocks) {
             val bh = estimateBlockHeight(blk)
             if (currentBucket.isNotEmpty() && currentHeight + bh > availableHeightDp) {
-                secPages.add(currentBucket.toList())
+                secPages.add(Triple(currentBucket.toList(), bucketStartOffset, bucketEndOffset))
                 currentBucket.clear()
                 currentHeight = 0f
             }
+            if (currentBucket.isEmpty()) {
+                bucketStartOffset = startOff
+            }
             currentBucket.add(blk)
+            bucketEndOffset = endOff
             currentHeight += bh
         }
         if (currentBucket.isNotEmpty()) {
-            secPages.add(currentBucket.toList())
+            secPages.add(Triple(currentBucket.toList(), bucketStartOffset, bucketEndOffset))
         }
         if (secPages.isEmpty()) {
-            secPages.add(emptyList())
+            secPages.add(Triple(emptyList(), 0, 0))
         }
 
         val totalForSection = secPages.size
-        secPages.forEachIndexed { pIdx, pBlocks ->
+        secPages.forEachIndexed { pIdx, (pBlocks, pStart, pEnd) ->
             result.add(
                 ReaderPageSlice(
                     sectionIndex = sIdx,
                     sectionTitle = sec.title,
                     blocks = pBlocks,
                     pageInSection = pIdx + 1,
-                    sectionTotalPages = totalForSection
+                    sectionTotalPages = totalForSection,
+                    startCharOffset = pStart,
+                    endCharOffset = pEnd
                 )
             )
         }
     }
 
     return result.ifEmpty {
-        listOf(ReaderPageSlice(0, "", emptyList(), 1, 1))
+        listOf(ReaderPageSlice(0, "", emptyList(), 1, 1, 0, 0))
     }
 }
 

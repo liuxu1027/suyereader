@@ -215,13 +215,16 @@ class MainActivity : ComponentActivity() {
                         onDeleteAnnotation = { annId ->
                             scope.launch { database.annotationDao().deleteById(annId) }
                         },
-                        onOpenTts = { startUnitIdx ->
+                        onOpenTts = { startUnitIdx, anchorText, charHint, autoPlay ->
                             val queue = TtsPlaybackService.splitChunksToSentences(openedContent.plainChunks)
                             ttsService?.loadBookQueue(
                                 bookId = openedBook.id,
                                 bookTitle = openedContent.title,
                                 items = queue,
                                 startUnitIndex = startUnitIdx,
+                                anchorText = anchorText,
+                                anchorCharHint = charHint,
+                                autoPlay = autoPlay,
                                 rate = settings.ttsRate,
                                 pitch = settings.ttsPitch,
                                 stopAfterChapter = settings.ttsStopAfterChapter
