@@ -131,6 +131,7 @@ class PreferencesStore(context: Context) {
             comicViewMode = comicMode,
             volumeKeyTurnPage = prefs.getBoolean("volumeKeyTurnPage", true),
             keepScreenOn = prefs.getBoolean("keepScreenOn", false),
+            brightness = prefs.getFloat("brightness", 1f),
             ttsRate = prefs.getFloat("ttsRate", 1.0f),
             ttsPitch = prefs.getFloat("ttsPitch", 1.0f),
             ttsSleepMinutes = 0,
@@ -151,6 +152,7 @@ class PreferencesStore(context: Context) {
             .putString("comicViewMode", settings.comicViewMode.name)
             .putBoolean("volumeKeyTurnPage", settings.volumeKeyTurnPage)
             .putBoolean("keepScreenOn", settings.keepScreenOn)
+            .putFloat("brightness", settings.brightness)
             .putFloat("ttsRate", settings.ttsRate)
             .putFloat("ttsPitch", settings.ttsPitch)
             .putBoolean("stopAfterChapter", settings.ttsStopAfterChapter)
