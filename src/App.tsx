@@ -123,7 +123,7 @@ export default function App() {
         parsedDocRef.current.cleanup?.();
         setParsedDoc(null);
         setActiveBook(null);
-        refreshBooks();
+        void refreshBooks();
       }
     };
 
@@ -315,6 +315,8 @@ export default function App() {
         onResetProgress={handleResetProgress}
         onDeleteBook={handleDeleteBook}
         onThemeChange={(theme) => handleSettingsChange({ theme })}
+        viewLayout={settings.bookshelfLayout}
+        onViewLayoutChange={(bookshelfLayout) => handleSettingsChange({ bookshelfLayout })}
         onOpenAndroidModal={() => setAndroidModalOpen(true)}
       />
       <AndroidBuildModal

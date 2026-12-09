@@ -364,30 +364,110 @@ object MobiParser {
                 if (mobiImageMap.containsKey(recIdx)) "suye-mobi://$recIdx" else ""
             }
 
-        val rawParts = rawHtml.split(Regex("<mbp:pagebreak\\s*/?>", RegexOption.IGNORE_CASE))
+        val initialParts = rawHtml.split(Regex("<mbp:pagebreak\\s*/?>", RegexOption.IGNORE_CASE))
             .filter { it.isNotBlank() }
             .ifEmpty { listOf(rawHtml) }
 
-        val dataCounter = intArrayOf(0)
-        val sections = mutableListOf<DocumentSection>()
-        for (part in rawParts) {
-            val (blocks, paras) = DocumentParser.extractHtmlBlocks(part) { src ->
-                when {
-                    src.startsWith("suye-mobi://") -> {
-                        val idx = src.removePrefix("suye-mobi://").toIntOrNull()
-                        idx?.let { mobiImageMap[it] }
+        // Split oversized single-stream HTML on <h1>/<h2> markers if <mbp:pagebreak/> was absent
+        val rawParts = if (initialParts.size == 1 && initialParts[0].length > 16000) {
+            val hSplit = initialParts[0].split(Regex("(?=(?is)<h[12]\\b)"))
+                .filter { it.isNotBlank() }
+            if (hSplit.size > 1) {
+                val merged = mutableListOf<String>()
+                val buf = StringBuilder()
+                for (piece in hSplit) {
+                    if (buf.length > 1200) {
+                        merged.add(buf.toString())
+                        buf.clear()
                     }
-                    src.startsWith("data:image/", ignoreCase = true) -> {
-                        DocumentParser.saveDataUriImage(src, imgDir, dataCounter)
-                    }
-                    else -> null
+                    buf.append(piece)
+                }
+                if (buf.isNotEmpty()) merged.add(buf.toString())
+                merged
+            } else {
+                initialParts
+            }
+        } else {
+            initialParts
+        }
+
+        // Filter empty/tag-only chunks upfront so part indices align 1:1 with sections
+        val rawParts = candidateParts.filter { part ->
+            Regex("(?is)<img\\b").containsMatchIn(part) ||
+                Html.fromHtml(
+                    part.replace(Regex("(?is)<(script|style|head)[^>]*>.*?</\\1>"), ""),
+                    Html.FROM_HTML_MODE_COMPACT
+                ).toString().trim().isNotEmpty()
+        }.ifEmpty { listOf(rawHtml) }
+
+        // Compute approximate byte ranges and anchor map across sections
+        val partByteRanges = mutableListOf<IntRange>()
+        val anchorToUnitMap = mutableMapOf<String, Int>()
+        var byteCursor = 0
+        rawParts.forEachIndexed { idx, part ->
+            val partBytesLen = part.toByteArray(header.charset).size
+            partByteRanges.add(byteCursor until (byteCursor + partBytesLen))
+            byteCursor += partBytesLen
+            Regex("(?is)\\b(?:id|name)\\s*=\\s*[\"']([^\"']+)[\"']").findAll(part).forEach { m ->
+                val aId = m.groupValues[1].trim()
+                if (aId.isNotEmpty() && !anchorToUnitMap.containsKey(aId)) {
+                    anchorToUnitMap[aId] = idx
                 }
             }
+        }
+
+        val dataCounter = intArrayOf(0)
+        val sections = mutableListOf<DocumentSection>()
+        val outline = mutableListOf<OutlineNode>()
+        rawParts.forEachIndexed { partIdx, part ->
+            val targetSectionIndex = sections.size
+            val (blocks, paras) = DocumentParser.extractHtmlBlocks(
+                rawHtml = part,
+                linkResolver = { rawHref ->
+                    when {
+                        rawHref.startsWith("filepos:") -> {
+                            val pos = rawHref.removePrefix("filepos:").toIntOrNull()
+                            val unit = if (pos != null) {
+                                partByteRanges.indexOfFirst { pos in it }
+                                    .takeIf { it >= 0 }
+                            } else null
+                            unit to null
+                        }
+                        rawHref.startsWith("#") -> {
+                            val anchor = rawHref.removePrefix("#").trim()
+                            val unit = anchorToUnitMap[anchor] ?: partIdx
+                            unit to anchor.takeIf { it.isNotEmpty() }
+                        }
+                        else -> null to null
+                    }
+                },
+                imageResolver = { src ->
+                    when {
+                        src.startsWith("suye-mobi://") -> {
+                            val idx = src.removePrefix("suye-mobi://").toIntOrNull()
+                            idx?.let { mobiImageMap[it] }
+                        }
+                        src.startsWith("data:image/", ignoreCase = true) -> {
+                            DocumentParser.saveDataUriImage(src, imgDir, dataCounter)
+                        }
+                        else -> null
+                    }
+                }
+            )
             val plain = paras.joinToString("\n\n")
-            if (plain.isEmpty() && blocks.none { it.kind == BlockKind.IMAGE }) continue
             val secTitle = blocks.firstOrNull {
                 it.kind == BlockKind.HEADING_1 || it.kind == BlockKind.HEADING_2
-            }?.text?.take(42) ?: paras.firstOrNull()?.take(36) ?: "第 ${sections.size + 1} 节"
+            }?.text?.take(42) ?: paras.firstOrNull()?.take(36) ?: "第 ${targetSectionIndex + 1} 节"
+            blocks.filter {
+                it.kind == BlockKind.HEADING_1 || it.kind == BlockKind.HEADING_2 || it.kind == BlockKind.HEADING_3
+            }.forEach { blk ->
+                val lvl = when (blk.kind) {
+                    BlockKind.HEADING_1 -> 1
+                    BlockKind.HEADING_2 -> 2
+                    else -> 3
+                }
+                outline.add(OutlineNode(blk.text, lvl, targetSectionIndex, blk.anchorId))
+            }
             sections.add(
                 DocumentSection(
                     title = secTitle,
@@ -402,15 +482,17 @@ object MobiParser {
             sections.add(DocumentSection(title = header.title, paragraphs = listOf("未解析到正文文本。"), plainText = ""))
         }
 
-        val outline = sections.mapIndexed { index, sec ->
-            OutlineNode(title = sec.title, level = 1, unitIndex = index)
+        val finalOutline = outline.ifEmpty {
+            sections.mapIndexed { index, sec ->
+                OutlineNode(title = sec.title, level = 1, unitIndex = index)
+            }
         }
 
         return ParsedBookContent(
             format = targetFormat,
             title = header.title,
             author = header.author,
-            outline = outline,
+            outline = finalOutline,
             sections = sections,
             plainChunks = sections.map { it.title to it.plainText },
             cleanup = { runCatching { imgDir.deleteRecursively() } }

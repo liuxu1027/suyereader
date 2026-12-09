@@ -425,9 +425,44 @@ export async function parseMobiOrAzw3(
     }
   }
 
-  // Split HTML stream on <mbp:pagebreak/> or <h1>/<h2> markers into comfortable chapters
-  const normalizedHtml = rawHtml
+  // Resolve all filepos byte offsets to safe inline anchor markers before pagebreak splitting
+  const fileposSet = new Set<number>();
+  const fpMatches = rawHtml.matchAll(/\bfilepos=["']?0*(\d+)["']?/gi);
+  for (const m of fpMatches) {
+    const n = Number(m[1]);
+    if (Number.isFinite(n) && n > 0 && n < fullTextBytes.length) {
+      fileposSet.add(n);
+    }
+  }
+
+  let htmlWithAnchors = rawHtml;
+  if (fileposSet.size > 0) {
+    const decoder = new TextDecoder(header.encoding, { fatal: false });
+    const insertions: { charPos: number; fp: number }[] = [];
+    for (const fp of fileposSet) {
+      const charIdx = decoder.decode(fullTextBytes.slice(0, fp)).length;
+      insertions.push({ charPos: Math.min(rawHtml.length, charIdx), fp });
+    }
+    insertions.sort((a, b) => b.charPos - a.charPos);
+    for (const ins of insertions) {
+      let safePos = ins.charPos;
+      const lastOpen = htmlWithAnchors.lastIndexOf('<', safePos);
+      const lastClose = htmlWithAnchors.lastIndexOf('>', safePos);
+      if (lastOpen > lastClose) {
+        const nextClose = htmlWithAnchors.indexOf('>', safePos);
+        safePos = nextClose >= 0 ? nextClose + 1 : lastOpen;
+      }
+      htmlWithAnchors =
+        htmlWithAnchors.slice(0, safePos) +
+        `<a id="suye-fp-${ins.fp}"></a>` +
+        htmlWithAnchors.slice(safePos);
+    }
+  }
+
+  // Split HTML stream on <mbp:pagebreak/> and rewrite embedded images & filepos attributes
+  const normalizedHtml = htmlWithAnchors
     .replace(/<mbp:pagebreak\s*\/?>/gi, '<!--SUYE_PAGEBREAK-->')
+    .replace(/\bfilepos=["']?0*(\d+)["']?/gi, (_, fpStr) => `href="#suye-fp-${Number(fpStr)}"`)
     .replace(/<img([^>]*?)recindex=["']?(\d+)["']?([^>]*)>/gi, (_, before, numStr, after) => {
       const recIdx = parseInt(numStr, 10);
       const url = imageMap.get(recIdx);
@@ -445,18 +480,24 @@ export async function parseMobiOrAzw3(
   const partsToRender = rawParts.length > 0 ? rawParts : [normalizedHtml];
 
   const chapters: TextChapter[] = [];
-  const outline: OutlineItem[] = [];
 
   for (let i = 0; i < partsToRender.length; i++) {
     const clean = DOMPurify.sanitize(partsToRender[i], {
       USE_PROFILES: { html: true },
-      ADD_ATTR: ['id', 'src', 'alt'],
+      ADD_ATTR: ['id', 'name', 'src', 'alt', 'data-suye-unit', 'data-suye-anchor'],
       ALLOWED_URI_REGEXP:
         /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|matrix|blob):|data:image\/|[^a-z]|[a-z+.-]+(?:[^a-z+.\-:]|$))/i,
     });
     const doc = new DOMParser().parseFromString(`<div>${clean}</div>`, 'text/html');
     const root = doc.body.firstElementChild as HTMLElement | null;
     if (!root) continue;
+
+    root.querySelectorAll('a[name]').forEach((a) => {
+      const nameAttr = a.getAttribute('name')?.trim();
+      if (nameAttr && !a.id) {
+        a.id = nameAttr;
+      }
+    });
 
     const plainText = (root.textContent || '').replace(/\s+\n/g, '\n').trim();
     if (!plainText && !root.querySelector('img')) continue;
@@ -468,20 +509,6 @@ export async function parseMobiOrAzw3(
         : `第 ${chapters.length + 1} 节`;
 
     const chIdx = chapters.length;
-    root.querySelectorAll('h1, h2, h3').forEach((h, hIdx) => {
-      const t = (h.textContent || '').trim();
-      if (!t) return;
-      const anchorId = h.id || `mobi-h-${chIdx}-${hIdx}`;
-      h.id = anchorId;
-      outline.push({
-        id: anchorId,
-        title: t,
-        level: Number(h.tagName.slice(1)),
-        unitIndex: chIdx,
-        anchorId,
-      });
-    });
-
     chapters.push({
       id: `mobi-ch-${chIdx}`,
       title: chTitle,
@@ -498,17 +525,21 @@ export async function parseMobiOrAzw3(
       const splitChapters: TextChapter[] = [];
       let bucketHtml = '';
       let bucketText = '';
+      let currentTitle = chapters[0].title;
       let secNum = 1;
       for (const el of blocks) {
         const isMajorHeading = /^H[12]$/.test(el.tagName);
         if ((isMajorHeading && bucketText.length > 600) || bucketText.length > 9000) {
           splitChapters.push({
             id: `mobi-sec-${secNum}`,
-            title: isMajorHeading ? (el.textContent?.trim() || `第 ${secNum} 节`) : `第 ${secNum} 节`,
+            title: currentTitle || `第 ${secNum} 节`,
             html: bucketHtml,
             text: bucketText.trim(),
           });
           secNum++;
+          currentTitle = isMajorHeading
+            ? (el.textContent?.trim() || `第 ${secNum} 节`)
+            : `第 ${secNum} 节`;
           bucketHtml = '';
           bucketText = '';
         }
@@ -518,7 +549,7 @@ export async function parseMobiOrAzw3(
       if (bucketText.trim()) {
         splitChapters.push({
           id: `mobi-sec-${secNum}`,
-          title: `第 ${secNum} 节`,
+          title: currentTitle || `第 ${secNum} 节`,
           html: bucketHtml,
           text: bucketText.trim(),
         });
@@ -527,6 +558,59 @@ export async function parseMobiOrAzw3(
         chapters.splice(0, chapters.length, ...splitChapters);
       }
     }
+  }
+
+  // Pass 2 on finalized chapters: index all element anchors, rewrite internal TOC links, and build aligned outline
+  const anchorToUnit = new Map<string, number>();
+  const chapterDocs: HTMLElement[] = [];
+  const outline: OutlineItem[] = [];
+
+  for (let chIdx = 0; chIdx < chapters.length; chIdx++) {
+    const doc = new DOMParser().parseFromString(`<div>${chapters[chIdx].html}</div>`, 'text/html');
+    const root = doc.body.firstElementChild as HTMLElement;
+    root.querySelectorAll('[id]').forEach((el) => {
+      if (el.id && !anchorToUnit.has(el.id)) {
+        anchorToUnit.set(el.id, chIdx);
+      }
+    });
+    root.querySelectorAll('a[name]').forEach((el) => {
+      const nm = el.getAttribute('name')?.trim();
+      if (nm) {
+        if (!el.id) el.id = nm;
+        if (!anchorToUnit.has(nm)) anchorToUnit.set(nm, chIdx);
+      }
+    });
+    root.querySelectorAll('h1, h2, h3').forEach((h, hIdx) => {
+      const t = (h.textContent || '').trim();
+      if (!t) return;
+      const anchorId = h.id || `mobi-h-${chIdx}-${hIdx}`;
+      h.id = anchorId;
+      anchorToUnit.set(anchorId, chIdx);
+      outline.push({
+        id: `${chIdx}-${hIdx}-${anchorId}`,
+        title: t,
+        level: Number(h.tagName.slice(1)),
+        unitIndex: chIdx,
+        anchorId,
+      });
+    });
+    chapterDocs.push(root);
+  }
+
+  for (let chIdx = 0; chIdx < chapters.length; chIdx++) {
+    const root = chapterDocs[chIdx];
+    root.querySelectorAll('a[href]').forEach((a) => {
+      const href = (a.getAttribute('href') || '').trim();
+      if (!href.startsWith('#') || href.length <= 1) return;
+      const frag = decodeURIComponent(href.slice(1));
+      const targetUnit = anchorToUnit.get(frag) ?? chIdx;
+      a.setAttribute('data-suye-unit', String(targetUnit));
+      a.setAttribute('data-suye-anchor', frag);
+    });
+    chapters[chIdx] = {
+      ...chapters[chIdx],
+      html: root.innerHTML,
+    };
   }
 
   const finalOutline =

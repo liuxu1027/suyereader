@@ -155,14 +155,13 @@ class MainActivity : ComponentActivity() {
                             parsedContent = null
                             activeBook = null
                         },
-                        onProgressChange = { unitIdx, totalUnits ->
-                            val pct = if (totalUnits <= 1) 100
-                            else (((unitIdx + 1) * 100f) / totalUnits).toInt().coerceIn(0, 100)
-                            scope.launch {
+                        onProgressChange = { unitIdx, offset, pct, totalUnits ->
+                            lifecycleScope.launch {
                                 database.bookDao().updateProgress(
                                     bookId = openedBook.id,
                                     progress = pct,
                                     unitIndex = unitIdx,
+                                    offset = offset,
                                     totalUnits = totalUnits,
                                     lastReadAt = System.currentTimeMillis()
                                 )
@@ -277,6 +276,12 @@ class MainActivity : ComponentActivity() {
                     BookshelfScreen(
                         books = books,
                         currentTheme = settings.theme,
+                        isGridView = settings.bookshelfGridView,
+                        onToggleViewLayout = {
+                            val updated = settings.copy(bookshelfGridView = !settings.bookshelfGridView)
+                            settings = updated
+                            prefsStore.saveSettings(updated)
+                        },
                         onThemeChange = { mode ->
                             settings = settings.copy(theme = mode)
                             prefsStore.saveSettings(settings)

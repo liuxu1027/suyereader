@@ -156,7 +156,7 @@ function extractHeadingsFromHtml(
 ): { sanitizedHtml: string; outline: OutlineItem[]; plainText: string } {
   const clean = DOMPurify.sanitize(html, {
     USE_PROFILES: { html: true },
-    ADD_ATTR: ['target', 'id', 'src', 'alt'],
+    ADD_ATTR: ['target', 'id', 'name', 'src', 'alt', 'data-suye-unit', 'data-suye-anchor'],
     ALLOWED_URI_REGEXP: SAFE_READER_URI_REGEX,
   });
   const doc = new DOMParser().parseFromString(`<div>${clean}</div>`, 'text/html');
@@ -164,6 +164,22 @@ function extractHeadingsFromHtml(
   if (!root) {
     return { sanitizedHtml: clean, outline: [], plainText: '' };
   }
+
+  root.querySelectorAll('a[name]').forEach((a) => {
+    const nameAttr = a.getAttribute('name')?.trim();
+    if (nameAttr && !a.id) {
+      a.id = nameAttr;
+    }
+  });
+
+  root.querySelectorAll('a[href]').forEach((a) => {
+    if (a.hasAttribute('data-suye-unit')) return;
+    const rawHref = (a.getAttribute('href') || '').trim();
+    if (rawHref.startsWith('#') && rawHref.length > 1) {
+      a.setAttribute('data-suye-unit', String(unitIndex));
+      a.setAttribute('data-suye-anchor', decodeUriSafe(rawHref.slice(1)));
+    }
+  });
 
   const outline: OutlineItem[] = [];
   const headings = root.querySelectorAll('h1, h2, h3, h4');
@@ -434,7 +450,18 @@ async function parseEpub(buffer: ArrayBuffer, fallbackTitle: string): Promise<Pa
 
   const chapters: TextChapter[] = [];
   const hrefToChapterIndex = new Map<string, number>();
+  const basenameToChapterIndex = new Map<string, number>();
 
+  interface PendingEpubChapter {
+    href: string;
+    parsedHtml: Document;
+    headingText: string;
+    plainText: string;
+    unitIndex: number;
+  }
+  const pendingChapters: PendingEpubChapter[] = [];
+
+  // Pass 1: Decode spine entries, resolve images, and populate complete href -> unitIndex map
   for (let i = 0; i < spineIds.length; i++) {
     const item = manifestMap.get(spineIds[i]);
     if (!item) continue;
@@ -477,58 +504,202 @@ async function parseEpub(buffer: ArrayBuffer, fallbackTitle: string): Promise<Pa
       }
     });
 
-    const bodyHtml = parsedHtml.body?.innerHTML || rawHtml;
+    const plainText = (parsedHtml.body?.textContent || '').replace(/\s+\n/g, '\n').trim();
+    const hasImg = Boolean(parsedHtml.body?.querySelector('img'));
+    if (plainText.length === 0 && !hasImg) continue;
+
+    const unitIndex = pendingChapters.length;
     const headingText =
-      parsedHtml.querySelector('h1, h2, h3, title')?.textContent?.trim() || `第 ${chapters.length + 1} 章`;
-    const { sanitizedHtml, plainText } = extractHeadingsFromHtml(bodyHtml, chapters.length);
+      parsedHtml.querySelector('h1, h2, h3, title')?.textContent?.trim() || `第 ${unitIndex + 1} 章`;
 
-    if (plainText.length === 0 && !sanitizedHtml.includes('<img')) continue;
+    hrefToChapterIndex.set(item.href, unitIndex);
+    hrefToChapterIndex.set(item.href.toLowerCase(), unitIndex);
+    const baseName = item.href.split('/').pop()?.toLowerCase();
+    if (baseName && !basenameToChapterIndex.has(baseName)) {
+      basenameToChapterIndex.set(baseName, unitIndex);
+    }
 
-    hrefToChapterIndex.set(item.href, chapters.length);
-    chapters.push({
-      id: `epub-ch-${chapters.length}`,
-      title: headingText,
-      html: sanitizedHtml,
-      text: plainText,
+    pendingChapters.push({
+      href: item.href,
+      parsedHtml,
+      headingText,
+      plainText,
+      unitIndex,
     });
   }
 
-  // Parse TOC (EPUB 3 nav or EPUB 2 toc.ncx)
+  const resolveChapterHref = (
+    baseHref: string,
+    rawHref: string | null,
+    fallbackUnitIndex?: number
+  ): { unitIndex: number; anchorId?: string } | null => {
+    if (!rawHref) return null;
+    const trimmed = rawHref.trim();
+    if (!trimmed || /^(https?:|mailto:|tel:|javascript:)/i.test(trimmed)) return null;
+    const hashIdx = trimmed.indexOf('#');
+    const pathPart = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+    const fragPart = hashIdx >= 0 ? decodeUriSafe(trimmed.slice(hashIdx + 1)) : '';
+    const anchorId = fragPart || undefined;
+
+    if (!pathPart) {
+      if (fallbackUnitIndex !== undefined) {
+        return { unitIndex: fallbackUnitIndex, anchorId };
+      }
+      return null;
+    }
+
+    const decodedPath = decodeUriSafe(pathPart);
+    const resolved = resolveZipPath(baseHref, decodedPath);
+    const direct =
+      hrefToChapterIndex.get(resolved) ?? hrefToChapterIndex.get(resolved.toLowerCase());
+    if (direct !== undefined) {
+      return { unitIndex: direct, anchorId };
+    }
+    const noLead = decodedPath.replace(/^\.?\/+/, '').toLowerCase();
+    if (hrefToChapterIndex.has(noLead)) {
+      return { unitIndex: hrefToChapterIndex.get(noLead)!, anchorId };
+    }
+    const base = noLead.split('/').pop();
+    if (base && basenameToChapterIndex.has(base)) {
+      return { unitIndex: basenameToChapterIndex.get(base)!, anchorId };
+    }
+    return null;
+  };
+
+  // Pass 2: Rewrite internal <a> links into data-suye-unit/data-suye-anchor & finalize chapters
+  const fallbackHeadingsOutline: OutlineItem[] = [];
+  for (const ch of pendingChapters) {
+    ch.parsedHtml.querySelectorAll('a[href]').forEach((aEl) => {
+      const target = resolveChapterHref(ch.href, aEl.getAttribute('href'), ch.unitIndex);
+      if (target) {
+        aEl.setAttribute('data-suye-unit', String(target.unitIndex));
+        if (target.anchorId) {
+          aEl.setAttribute('data-suye-anchor', target.anchorId);
+          aEl.setAttribute('href', `#${target.anchorId}`);
+        } else {
+          aEl.setAttribute('href', `#suye-unit-${target.unitIndex}`);
+        }
+        aEl.removeAttribute('target');
+      }
+    });
+
+    const bodyHtml = ch.parsedHtml.body?.innerHTML || '';
+    const { sanitizedHtml, outline: chHeadings, plainText } = extractHeadingsFromHtml(
+      bodyHtml,
+      ch.unitIndex
+    );
+    fallbackHeadingsOutline.push(...chHeadings);
+
+    chapters.push({
+      id: `epub-ch-${ch.unitIndex}`,
+      title: ch.headingText,
+      html: sanitizedHtml,
+      text: plainText || ch.plainText,
+    });
+  }
+
+  // Parse TOC (EPUB 3 nav or EPUB 2 toc.ncx) preserving hierarchy levels & anchorIds
   const outline: OutlineItem[] = [];
   const navItem = Array.from(manifestMap.values()).find((m) => m.properties.includes('nav'));
   if (navItem && zip.file(navItem.href)) {
     const navHtml = await zip.file(navItem.href)!.async('string');
     const navDoc = new DOMParser().parseFromString(navHtml, 'text/html');
     const tocNav = navDoc.querySelector('nav[epub\\:type="toc"], nav#toc, nav');
-    tocNav?.querySelectorAll('a').forEach((a, idx) => {
-      const label = (a.textContent || '').trim();
-      const href = a.getAttribute('href');
-      if (!label || !href) return;
-      const resolved = resolveZipPath(navItem.href, decodeURIComponent(href));
-      const chIdx = hrefToChapterIndex.get(resolved) ?? 0;
-      outline.push({ id: `toc-${idx}`, title: label, level: 1, unitIndex: chIdx });
-    });
+    if (tocNav) {
+      let navIdx = 0;
+      const walkNavList = (listEl: Element, level: number) => {
+        Array.from(listEl.children).forEach((child) => {
+          if (child.tagName.toLowerCase() !== 'li') return;
+          const anchor = Array.from(child.children).find(
+            (c) => c.tagName.toLowerCase() === 'a'
+          ) || child.querySelector(':scope > span > a, :scope > a');
+          if (anchor) {
+            const label = (anchor.textContent || '').trim();
+            const href = anchor.getAttribute('href');
+            const target = resolveChapterHref(navItem.href, href);
+            if (label && target) {
+              outline.push({
+                id: `toc-${navIdx++}`,
+                title: label,
+                level: Math.min(3, level),
+                unitIndex: target.unitIndex,
+                anchorId: target.anchorId,
+              });
+            }
+          }
+          Array.from(child.children).forEach((sub) => {
+            const tag = sub.tagName.toLowerCase();
+            if (tag === 'ol' || tag === 'ul') {
+              walkNavList(sub, level + 1);
+            }
+          });
+        });
+      };
+      const topLists = Array.from(tocNav.children).filter((c) => {
+        const t = c.tagName.toLowerCase();
+        return t === 'ol' || t === 'ul';
+      });
+      if (topLists.length > 0) {
+        topLists.forEach((l) => walkNavList(l, 1));
+      } else {
+        tocNav.querySelectorAll('a').forEach((a, idx) => {
+          const label = (a.textContent || '').trim();
+          const target = resolveChapterHref(navItem.href, a.getAttribute('href'));
+          if (label && target) {
+            outline.push({
+              id: `toc-${idx}`,
+              title: label,
+              level: 1,
+              unitIndex: target.unitIndex,
+              anchorId: target.anchorId,
+            });
+          }
+        });
+      }
+    }
   } else {
     const ncxItem = Array.from(manifestMap.values()).find(
-      (m) => m.mediaType.includes('ncx') || m.href.endsWith('.ncx')
+      (m) => m.mediaType.includes('ncx') || m.href.toLowerCase().endsWith('.ncx')
     );
     if (ncxItem && zip.file(ncxItem.href)) {
       const ncxXml = await zip.file(ncxItem.href)!.async('string');
       const ncxDoc = new DOMParser().parseFromString(ncxXml, 'application/xml');
-      ncxDoc.querySelectorAll('navPoint').forEach((pt, idx) => {
-        const label = pt.querySelector('navLabel > text')?.textContent?.trim();
-        const src = pt.querySelector('content')?.getAttribute('src');
-        if (!label || !src) return;
-        const resolved = resolveZipPath(ncxItem.href, decodeURIComponent(src));
-        const chIdx = hrefToChapterIndex.get(resolved) ?? 0;
-        outline.push({ id: `ncx-${idx}`, title: label, level: 1, unitIndex: chIdx });
-      });
+      let ncxIdx = 0;
+      const walkNavPoint = (pt: Element, level: number) => {
+        const labelEl = Array.from(pt.children).find(
+          (c) => c.localName === 'navLabel'
+        )?.querySelector('text');
+        const contentEl = Array.from(pt.children).find((c) => c.localName === 'content');
+        const label = labelEl?.textContent?.trim();
+        const src = contentEl?.getAttribute('src') || null;
+        const target = resolveChapterHref(ncxItem.href, src);
+        if (label && target) {
+          outline.push({
+            id: `ncx-${ncxIdx++}`,
+            title: label,
+            level: Math.min(3, level),
+            unitIndex: target.unitIndex,
+            anchorId: target.anchorId,
+          });
+        }
+        Array.from(pt.children)
+          .filter((c) => c.localName === 'navPoint')
+          .forEach((childPt) => walkNavPoint(childPt, level + 1));
+      };
+      const navMap = ncxDoc.querySelector('navMap');
+      if (navMap) {
+        Array.from(navMap.children)
+          .filter((c) => c.localName === 'navPoint')
+          .forEach((pt) => walkNavPoint(pt, 1));
+      }
     }
   }
 
   const finalOutline =
     outline.length > 0
       ? outline
+      : fallbackHeadingsOutline.length > 0
+      ? fallbackHeadingsOutline
       : chapters.map((ch, idx) => ({
           id: `ch-${idx}`,
           title: ch.title,

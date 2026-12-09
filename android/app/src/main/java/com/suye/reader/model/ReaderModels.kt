@@ -92,13 +92,17 @@ enum class BlockKind {
     QUOTE,
     CODE,
     IMAGE,
+    TOC_LINK,
     BODY
 }
 
 data class DocumentBlock(
     val kind: BlockKind,
     val text: String,
-    val imagePath: String? = null
+    val imagePath: String? = null,
+    val anchorId: String? = null,
+    val linkUnitIndex: Int? = null,
+    val linkAnchorId: String? = null
 )
 
 @Entity(tableName = "books")
@@ -114,6 +118,7 @@ data class BookEntity(
     val lastReadAt: Long,
     val progress: Int = 0,
     val currentUnitIndex: Int = 0,
+    val currentOffset: Int = 0,
     val totalUnits: Int = 1,
     val isSample: Boolean = false,
     val sampleKey: String? = null
@@ -151,13 +156,15 @@ data class ReaderSettings(
     val ttsRate: Float = 1.0f,
     val ttsPitch: Float = 1.0f,
     val ttsSleepMinutes: Int = 0,
-    val ttsStopAfterChapter: Boolean = false
+    val ttsStopAfterChapter: Boolean = false,
+    val bookshelfGridView: Boolean = true
 )
 
 data class OutlineNode(
     val title: String,
     val level: Int,
-    val unitIndex: Int
+    val unitIndex: Int,
+    val anchorId: String? = null
 )
 
 data class DocumentSection(

@@ -8,6 +8,8 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.suye.reader.model.AnnotationEntity
 import com.suye.reader.model.BookEntity
 import com.suye.reader.model.ComicViewMode
@@ -32,14 +34,15 @@ interface BookDao {
     @Query("UPDATE books SET title = :title, author = :author WHERE id = :bookId")
     suspend fun updateMetadata(bookId: String, title: String, author: String)
 
-    @Query("UPDATE books SET progress = 0, currentUnitIndex = 0 WHERE id = :bookId")
+    @Query("UPDATE books SET progress = 0, currentUnitIndex = 0, currentOffset = 0 WHERE id = :bookId")
     suspend fun resetProgress(bookId: String)
 
-    @Query("UPDATE books SET progress = :progress, currentUnitIndex = :unitIndex, totalUnits = :totalUnits, lastReadAt = :lastReadAt WHERE id = :bookId")
+    @Query("UPDATE books SET progress = :progress, currentUnitIndex = :unitIndex, currentOffset = :offset, totalUnits = :totalUnits, lastReadAt = :lastReadAt WHERE id = :bookId")
     suspend fun updateProgress(
         bookId: String,
         progress: Int,
         unitIndex: Int,
+        offset: Int,
         totalUnits: Int,
         lastReadAt: Long
     )
@@ -68,7 +71,7 @@ interface AnnotationDao {
 
 @Database(
     entities = [BookEntity::class, AnnotationEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -79,13 +82,23 @@ abstract class AppDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
+        private val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE books ADD COLUMN currentOffset INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 Room.databaseBuilder(
                     context.applicationContext,
                     AppDatabase::class.java,
                     "suye_reader.db"
-                ).build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .fallbackToDestructiveMigration()
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }
@@ -135,7 +148,8 @@ class PreferencesStore(context: Context) {
             ttsRate = prefs.getFloat("ttsRate", 1.0f),
             ttsPitch = prefs.getFloat("ttsPitch", 1.0f),
             ttsSleepMinutes = 0,
-            ttsStopAfterChapter = prefs.getBoolean("stopAfterChapter", false)
+            ttsStopAfterChapter = prefs.getBoolean("stopAfterChapter", false),
+            bookshelfGridView = prefs.getBoolean("bookshelfGridView", true)
         )
     }
 
@@ -156,6 +170,7 @@ class PreferencesStore(context: Context) {
             .putFloat("ttsRate", settings.ttsRate)
             .putFloat("ttsPitch", settings.ttsPitch)
             .putBoolean("stopAfterChapter", settings.ttsStopAfterChapter)
+            .putBoolean("bookshelfGridView", settings.bookshelfGridView)
             .apply()
     }
 }

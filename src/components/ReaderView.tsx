@@ -87,9 +87,20 @@ export function ReaderView({
     return 1;
   }, [parsed]);
 
-  const [currentUnitIndex, setCurrentUnitIndex] = useState(() =>
+  const initialUnitRef = useRef(
     Math.min(Math.max(0, book.currentUnitIndex || 0), Math.max(0, totalUnits - 1))
   );
+  const initialScrollRatioRef = useRef(
+    Math.min(1, Math.max(0, book.scrollRatio || 0))
+  );
+  const isRestoringRef = useRef(true);
+  const latestProgressRef = useRef({
+    currentUnitIndex: initialUnitRef.current,
+    scrollRatio: initialScrollRatioRef.current,
+    progress: book.progress || 0,
+  });
+
+  const [currentUnitIndex, setCurrentUnitIndex] = useState(() => initialUnitRef.current);
   const [barsVisible, setBarsVisible] = useState(true);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('toc');
@@ -127,106 +138,233 @@ export function ReaderView({
   );
 
   // Compute progress percentage & persist
+  const computeProgressPct = useCallback(
+    (unitIdx: number, scrollRatio = 0) => {
+      if (totalUnits <= 1) {
+        return Math.min(100, Math.max(0, Math.round(scrollRatio * 100)));
+      }
+      if (unitIdx === 0 && scrollRatio <= 0.02) return 0;
+      const ratioWithin = Math.min(1, Math.max(0, scrollRatio));
+      return Math.min(
+        100,
+        Math.max(1, Math.round(((unitIdx + Math.max(0.08, ratioWithin)) / totalUnits) * 100))
+      );
+    },
+    [totalUnits]
+  );
+
   const reportProgress = useCallback(
     (unitIdx: number, scrollRatio = 0) => {
-      const pct =
-        totalUnits <= 1
-          ? Math.max(book.progress || 0, Math.round(scrollRatio * 100))
-          : Math.min(100, Math.round(((unitIdx + 1) / totalUnits) * 100));
+      const clampedUnit = Math.min(Math.max(0, unitIdx), Math.max(0, totalUnits - 1));
+      const clampedRatio = Math.min(1, Math.max(0, scrollRatio));
+      const pct = computeProgressPct(clampedUnit, clampedRatio);
+      latestProgressRef.current = {
+        currentUnitIndex: clampedUnit,
+        scrollRatio: clampedRatio,
+        progress: pct,
+      };
       onProgressUpdate(book.id, {
-        currentUnitIndex: unitIdx,
-        scrollRatio,
+        currentUnitIndex: clampedUnit,
+        scrollRatio: clampedRatio,
         totalUnits,
         progress: pct,
         lastReadAt: Date.now(),
       });
     },
-    [book.id, book.progress, onProgressUpdate, totalUnits]
+    [book.id, computeProgressPct, onProgressUpdate, totalUnits]
   );
 
-  // Track vertical scroll ratio & visible chapter for scrollable prose/code
+  const flushLatestProgress = useCallback(() => {
+    if (isRestoringRef.current) return;
+    const snap = latestProgressRef.current;
+    onProgressUpdate(book.id, {
+      currentUnitIndex: snap.currentUnitIndex,
+      scrollRatio: snap.scrollRatio,
+      totalUnits,
+      progress: snap.progress,
+      lastReadAt: Date.now(),
+    });
+  }, [book.id, onProgressUpdate, totalUnits]);
+
+  // Track vertical scroll ratio & visible chapter for scrollable/paginated views
   useEffect(() => {
     let timer: number | undefined;
     const handleScroll = () => {
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        const docHeight = document.documentElement.scrollHeight - window.innerHeight;
-        const ratio = docHeight > 0 ? Math.min(1, Math.max(0, window.scrollY / docHeight)) : 1;
-        if (totalUnits === 1) {
-          onProgressUpdate(book.id, {
-            currentUnitIndex,
-            scrollRatio: ratio,
-            totalUnits,
-            progress: Math.max(5, Math.round(ratio * 100)),
-            lastReadAt: Date.now(),
-          });
-        } else if (
-          settingsRef.current.pageLayout === 'scroll' &&
-          contentAreaRef.current &&
-          !ttsPlayingRef.current
-        ) {
-          const sections = contentAreaRef.current.querySelectorAll<HTMLElement>('section[data-unit-index]');
-          let visibleUnit = currentUnitIndex;
-          for (const sec of sections) {
-            const rect = sec.getBoundingClientRect();
-            if (rect.top <= 120 && rect.bottom > 80) {
-              const idx = Number(sec.getAttribute('data-unit-index'));
-              if (!Number.isNaN(idx)) visibleUnit = idx;
+      if (isRestoringRef.current) return;
+      const docHeight = document.documentElement.scrollHeight - window.innerHeight;
+      const pageRatio = docHeight > 0 ? Math.min(1, Math.max(0, window.scrollY / docHeight)) : 0;
+
+      if (totalUnits === 1 || settingsRef.current.pageLayout === 'paginated') {
+        const curUnit = currentUnitIndexRef.current;
+        latestProgressRef.current = {
+          currentUnitIndex: curUnit,
+          scrollRatio: Number(pageRatio.toFixed(4)),
+          progress: computeProgressPct(curUnit, pageRatio),
+        };
+      } else if (contentAreaRef.current && !ttsPlayingRef.current) {
+        const sections = contentAreaRef.current.querySelectorAll<HTMLElement>('section[data-unit-index]');
+        let visibleUnit = currentUnitIndexRef.current;
+        let visibleSectionRatio = 0;
+        for (const sec of sections) {
+          const rect = sec.getBoundingClientRect();
+          if (rect.top <= 140 && rect.bottom > 80) {
+            const idx = Number(sec.getAttribute('data-unit-index'));
+            if (!Number.isNaN(idx)) {
+              visibleUnit = idx;
+              const scrollable = Math.max(1, rect.height - 96);
+              visibleSectionRatio = Math.min(
+                1,
+                Math.max(0, (88 - rect.top) / scrollable)
+              );
             }
           }
-          if (visibleUnit !== currentUnitIndex) {
-            setCurrentUnitIndex(visibleUnit);
-            const pct = Math.min(100, Math.round(((visibleUnit + 1) / totalUnits) * 100));
-            onProgressUpdate(book.id, {
-              currentUnitIndex: visibleUnit,
-              scrollRatio: 0,
-              totalUnits,
-              progress: pct,
-              lastReadAt: Date.now(),
-            });
-          }
         }
-      }, 350);
+        latestProgressRef.current = {
+          currentUnitIndex: visibleUnit,
+          scrollRatio: Number(visibleSectionRatio.toFixed(4)),
+          progress: computeProgressPct(visibleUnit, visibleSectionRatio),
+        };
+      }
+
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (isRestoringRef.current) return;
+        const snap = latestProgressRef.current;
+        if (snap.currentUnitIndex !== currentUnitIndexRef.current) {
+          setCurrentUnitIndex(snap.currentUnitIndex);
+        }
+        reportProgress(snap.currentUnitIndex, snap.scrollRatio);
+      }, 220);
     };
+
     window.addEventListener('scroll', handleScroll, { passive: true });
+    const onPageHide = () => flushLatestProgress();
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flushLatestProgress();
+    };
+    window.addEventListener('pagehide', onPageHide);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       window.clearTimeout(timer);
       window.removeEventListener('scroll', handleScroll);
+      window.removeEventListener('pagehide', onPageHide);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [book.id, currentUnitIndex, onProgressUpdate, totalUnits]);
+  }, [computeProgressPct, flushLatestProgress, reportProgress, totalUnits]);
 
-  // Restore scroll position on single-unit docs once on mount
+  // Flush final reading position when unmounting the reader
   useEffect(() => {
-    if (totalUnits === 1 && book.scrollRatio > 0.03) {
-      const id = window.setTimeout(() => {
-        const docHeight = document.documentElement.scrollHeight - window.innerHeight;
-        if (docHeight > 0) {
-          window.scrollTo({ top: docHeight * book.scrollRatio, behavior: 'auto' });
+    return () => {
+      flushLatestProgress();
+    };
+  }, [flushLatestProgress]);
+
+  // Restore saved unit & scroll position strictly once on book open
+  useEffect(() => {
+    isRestoringRef.current = true;
+    const targetUnit = initialUnitRef.current;
+    const targetRatio = initialScrollRatioRef.current;
+
+    const performRestore = () => {
+      if (totalUnits <= 1 || settingsRef.current.pageLayout === 'paginated') {
+        if (targetRatio > 0.01) {
+          const docHeight = document.documentElement.scrollHeight - window.innerHeight;
+          if (docHeight > 0) {
+            window.scrollTo({ top: docHeight * targetRatio, behavior: 'auto' });
+          }
         }
-      }, 150);
-      return () => window.clearTimeout(id);
-    }
-  }, [book.scrollRatio, totalUnits]);
+      } else if (targetUnit > 0 || targetRatio > 0.01) {
+        const sec = document.getElementById(`chapter-section-${targetUnit}`);
+        if (sec) {
+          const rect = sec.getBoundingClientRect();
+          const secTop = rect.top + window.scrollY;
+          const intraOffset = Math.max(0, (rect.height - 96) * targetRatio);
+          window.scrollTo({
+            top: Math.max(0, secTop + intraOffset - 72),
+            behavior: 'auto',
+          });
+        }
+      }
+    };
+
+    const t1 = window.setTimeout(performRestore, 60);
+    const t2 = window.setTimeout(performRestore, 220);
+    const t3 = window.setTimeout(() => {
+      performRestore();
+      isRestoringRef.current = false;
+    }, 380);
+
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+      window.clearTimeout(t3);
+    };
+    // Intentionally scoped to book.id so live scroll saves never re-trigger restore
+  }, [book.id, totalUnits]);
+
+  const scrollToAnchorOrUnit = useCallback((unitIdx: number, anchorId?: string, titleHint?: string) => {
+    const attemptScroll = () => {
+      if (anchorId) {
+        const directEl =
+          document.getElementById(anchorId) ||
+          document.getElementsByName(anchorId)[0] ||
+          null;
+        if (directEl) {
+          const top = directEl.getBoundingClientRect().top + window.scrollY - 76;
+          window.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+          return true;
+        }
+      }
+
+      if (titleHint) {
+        const cleanHint = titleHint.replace(/\s+/g, '').toLowerCase();
+        const secEl = document.getElementById(`chapter-section-${unitIdx}`);
+        const scope = secEl || contentAreaRef.current;
+        if (scope && cleanHint.length >= 2) {
+          const headings = scope.querySelectorAll('h1, h2, h3, h4');
+          for (const h of headings) {
+            const hText = (h.textContent || '').replace(/\s+/g, '').toLowerCase();
+            if (hText && (hText.includes(cleanHint) || cleanHint.includes(hText))) {
+              const top = h.getBoundingClientRect().top + window.scrollY - 76;
+              window.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+              return true;
+            }
+          }
+        }
+      }
+
+      const sec = document.getElementById(`chapter-section-${unitIdx}`);
+      if (sec) {
+        const top = sec.getBoundingClientRect().top + window.scrollY - 68;
+        window.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+        return true;
+      }
+      return false;
+    };
+
+    window.setTimeout(() => {
+      if (!attemptScroll()) {
+        window.setTimeout(attemptScroll, 140);
+      }
+    }, 50);
+  }, []);
 
   const handleUnitChange = useCallback(
-    (unitIdx: number, anchorId?: string) => {
+    (unitIdx: number, anchorId?: string, titleHint?: string) => {
       const clamped = Math.min(Math.max(0, unitIdx), Math.max(0, totalUnits - 1));
+      isRestoringRef.current = false;
       setCurrentUnitIndex(clamped);
       reportProgress(clamped, 0);
 
-      if (anchorId) {
-        window.setTimeout(() => {
-          const el = document.getElementById(anchorId);
-          if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }, 60);
+      if (anchorId || titleHint) {
+        scrollToAnchorOrUnit(clamped, anchorId, titleHint);
       } else if (parsed.chapters && settings.pageLayout === 'scroll') {
-        window.setTimeout(() => {
-          const sec = document.getElementById(`chapter-section-${clamped}`);
-          if (sec) sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }, 60);
+        scrollToAnchorOrUnit(clamped);
+      } else if (settings.pageLayout === 'paginated') {
+        window.scrollTo({ top: 0, behavior: 'auto' });
       }
     },
-    [parsed.chapters, reportProgress, settings.pageLayout, totalUnits]
+    [parsed.chapters, reportProgress, scrollToAnchorOrUnit, settings.pageLayout, totalUnits]
   );
 
   // Bookmarks check for current unit
@@ -660,13 +798,14 @@ export function ReaderView({
           e.preventDefault();
         } else {
           stopWebTts();
+          flushLatestProgress();
           onBack();
         }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [dismissTopLayer, onBack]);
+  }, [dismissTopLayer, flushLatestProgress, onBack]);
 
   const turnPageByTap = useCallback(
     (delta: -1 | 1) => {
@@ -759,6 +898,69 @@ export function ReaderView({
       return;
     }
 
+    const anchorEl = target.closest('a');
+    if (anchorEl instanceof HTMLAnchorElement) {
+      const unitAttr = anchorEl.getAttribute('data-suye-unit');
+      const anchorAttr = anchorEl.getAttribute('data-suye-anchor');
+      const rawHref = (anchorEl.getAttribute('href') || '').trim();
+      const linkTitle = (anchorEl.textContent || '').trim();
+
+      if (unitAttr !== null) {
+        e.preventDefault();
+        const parsedUnit = Number(unitAttr);
+        const resolvedUnit = Number.isNaN(parsedUnit) ? currentUnitIndex : parsedUnit;
+        handleUnitChange(resolvedUnit, anchorAttr || undefined, linkTitle);
+        return;
+      }
+
+      if (rawHref.startsWith('#')) {
+        e.preventDefault();
+        const frag = rawHref.length > 1 ? decodeURIComponent(rawHref.slice(1)) : '';
+        if (frag.startsWith('suye-unit-')) {
+          const u = Number(frag.replace('suye-unit-', ''));
+          if (!Number.isNaN(u)) {
+            handleUnitChange(u, undefined, linkTitle);
+            return;
+          }
+        }
+        const hostEl = frag
+          ? document.getElementById(frag) || document.getElementsByName(frag)[0] || null
+          : null;
+        const secEl = hostEl?.closest('[data-unit-index]');
+        const secUnit = secEl ? Number(secEl.getAttribute('data-unit-index')) : NaN;
+        if (!Number.isNaN(secUnit)) {
+          handleUnitChange(secUnit, frag || undefined, linkTitle);
+          return;
+        }
+        const outlineMatch = parsed.outline.find(
+          (o) =>
+            (frag && o.anchorId === frag) ||
+            (linkTitle.length >= 2 &&
+              o.title.replace(/\s+/g, '').toLowerCase() === linkTitle.replace(/\s+/g, '').toLowerCase())
+        );
+        if (outlineMatch) {
+          handleUnitChange(outlineMatch.unitIndex, outlineMatch.anchorId || frag || undefined, linkTitle);
+          return;
+        }
+        handleUnitChange(currentUnitIndex, frag || undefined, linkTitle);
+        return;
+      }
+
+      if (rawHref && !/^(https?:|mailto:|tel:)/i.test(rawHref)) {
+        e.preventDefault();
+        const outlineMatch = parsed.outline.find(
+          (o) =>
+            linkTitle.length >= 2 &&
+            o.title.replace(/\s+/g, '').toLowerCase().includes(linkTitle.replace(/\s+/g, '').toLowerCase())
+        );
+        if (outlineMatch) {
+          handleUnitChange(outlineMatch.unitIndex, outlineMatch.anchorId, linkTitle);
+        }
+        return;
+      }
+      return;
+    }
+
     if (
       target.closest(
         'button, a, input, textarea, select, label, [role="button"], mark, nav'
@@ -792,6 +994,7 @@ export function ReaderView({
                 type="button"
                 onClick={() => {
                   stopWebTts();
+                  flushLatestProgress();
                   onBack();
                 }}
               className="min-h-[44px] px-2.5 rounded-lg flex items-center gap-1.5 text-sm font-medium text-[var(--paper-ink)] hover:bg-[var(--paper-surface)] transition-colors whitespace-nowrap shrink-0"
@@ -1167,27 +1370,35 @@ export function ReaderView({
                       该文档暂无层级目录
                     </p>
                   ) : (
-                    parsed.outline.map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => {
-                          handleUnitChange(item.unitIndex, item.anchorId);
-                          setDrawerOpen(false);
-                        }}
-                        style={{ paddingLeft: `${12 + (item.level - 1) * 14}px` }}
-                        className={`w-full min-h-[42px] py-2 pr-3 text-left text-sm rounded-lg transition-colors flex items-center justify-between gap-2 ${
-                          item.unitIndex === currentUnitIndex
-                            ? 'bg-[var(--paper-accent-soft)] text-[var(--paper-accent)] font-medium'
-                            : 'text-[var(--paper-ink)] hover:bg-[var(--paper-surface)]'
-                        }`}
-                      >
-                        <span className="truncate">{item.title}</span>
-                        <span className="text-[11px] tabular-nums text-[var(--paper-subtle)] shrink-0">
-                          {item.unitIndex + 1}
-                        </span>
-                      </button>
-                    ))
+                    parsed.outline.map((item) => {
+                      const isSub = item.level >= 2;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            handleUnitChange(item.unitIndex, item.anchorId, item.title);
+                            setDrawerOpen(false);
+                          }}
+                          style={{ paddingLeft: `${12 + (item.level - 1) * 14}px` }}
+                          className={`w-full min-h-[40px] py-2 pr-3 text-left rounded-lg transition-colors flex items-center justify-between gap-2 ${
+                            item.unitIndex === currentUnitIndex
+                              ? 'bg-[var(--paper-accent-soft)] text-[var(--paper-accent)] font-semibold'
+                              : isSub
+                              ? 'text-xs text-[var(--paper-muted)] hover:text-[var(--paper-ink)] hover:bg-[var(--paper-surface)]'
+                              : 'text-sm font-medium text-[var(--paper-ink)] hover:bg-[var(--paper-surface)]'
+                          }`}
+                        >
+                          <span className="truncate flex items-center gap-2">
+                            {isSub && <span className="text-[10px] opacity-60">•</span>}
+                            <span className="truncate">{item.title}</span>
+                          </span>
+                          <span className="text-[11px] tabular-nums text-[var(--paper-subtle)] shrink-0">
+                            {item.unitIndex + 1}
+                          </span>
+                        </button>
+                      );
+                    })
                   )}
                 </div>
               )}

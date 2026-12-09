@@ -91,6 +91,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -192,6 +193,12 @@ private data class ReaderPageSlice(
     val endCharOffset: Int = 0
 )
 
+private data class AnchorJumpTarget(
+    val unitIndex: Int,
+    val anchorId: String? = null,
+    val title: String? = null
+)
+
 private data class VisibleTtsAnchor(
     val unitIndex: Int = 0,
     val anchorText: String? = null,
@@ -216,7 +223,7 @@ fun ReaderScreen(
     ttsState: TtsPlaybackState,
     volumeKeyEvents: SharedFlow<Int>,
     onBack: () -> Unit,
-    onProgressChange: (unitIndex: Int, totalUnits: Int) -> Unit,
+    onProgressChange: (unitIndex: Int, offset: Int, progressPercent: Int, totalUnits: Int) -> Unit,
     onSettingsChange: (ReaderSettings) -> Unit,
     onToggleBookmark: (unitIndex: Int, unitLabel: String, preview: String) -> Unit,
     onAddHighlightOrNote: (unitIndex: Int, unitLabel: String, quote: String, note: String?, colorKey: String) -> Unit,
@@ -249,6 +256,11 @@ fun ReaderScreen(
     var currentUnitIndex by remember(book.id) {
         mutableIntStateOf(book.currentUnitIndex.coerceIn(0, (totalUnits - 1).coerceAtLeast(0)))
     }
+    var currentOffset by remember(book.id) {
+        mutableIntStateOf(book.currentOffset.coerceAtLeast(0))
+    }
+    var anchorJumpTarget by remember(book.id) { mutableStateOf<AnchorJumpTarget?>(null) }
+    var anchorJumpNonce by remember(book.id) { mutableIntStateOf(0) }
     var visibleTtsAnchor by remember(book.id) {
         mutableStateOf(VisibleTtsAnchor(unitIndex = currentUnitIndex))
     }
@@ -298,13 +310,75 @@ fun ReaderScreen(
     val isCodeFormat = content.format == DocumentFormat.JSON || content.format == DocumentFormat.CODE
 
     val hasBookmarkHere = annotations.any { it.kind == "bookmark" && it.unitIndex == currentUnitIndex }
-    val progressPercent = remember(currentUnitIndex, totalUnits) {
-        if (totalUnits <= 1) 100
-        else (((currentUnitIndex + 1) * 100f) / totalUnits).roundToInt().coerceIn(0, 100)
+    val progressPercent = remember(currentUnitIndex, currentOffset, totalUnits, isProseFormat, isCodeFormat, content) {
+        when {
+            isProseFormat -> {
+                val secLen = content.sections.getOrNull(currentUnitIndex)?.plainText?.length?.coerceAtLeast(1) ?: 1
+                val intra = (currentOffset.toFloat() / secLen).coerceIn(0f, 1f)
+                if (totalUnits <= 1) {
+                    (intra * 100f).roundToInt().coerceIn(if (currentOffset > 0) 1 else 0, 100)
+                } else {
+                    (((currentUnitIndex + intra) / totalUnits) * 100f).roundToInt().coerceIn(if (currentUnitIndex > 0 || currentOffset > 0) 1 else 0, 100)
+                }
+            }
+            isCodeFormat -> {
+                val totalLines = content.codeLines.size.coerceAtLeast(1)
+                ((currentOffset.toFloat() / totalLines) * 100f).roundToInt().coerceIn(if (currentOffset > 0) 1 else 0, 100)
+            }
+            totalUnits <= 1 -> 100
+            else -> (((currentUnitIndex + 1) * 100f) / totalUnits).roundToInt().coerceIn(0, 100)
+        }
     }
 
-    LaunchedEffect(currentUnitIndex) {
-        onProgressChange(currentUnitIndex, totalUnits)
+    val latestUnitIndex by rememberUpdatedState(currentUnitIndex)
+    val latestOffset by rememberUpdatedState(currentOffset)
+    val latestProgress by rememberUpdatedState(progressPercent)
+    val latestOnProgressChange by rememberUpdatedState(onProgressChange)
+
+    LaunchedEffect(currentUnitIndex, currentOffset, progressPercent) {
+        onProgressChange(currentUnitIndex, currentOffset, progressPercent, totalUnits)
+    }
+
+    DisposableEffect(book.id) {
+        onDispose {
+            latestOnProgressChange(latestUnitIndex, latestOffset, latestProgress, totalUnits)
+        }
+    }
+
+    fun exitReaderWithSave() {
+        latestOnProgressChange(latestUnitIndex, latestOffset, latestProgress, totalUnits)
+        onBack()
+    }
+
+    fun jumpToTarget(targetUnit: Int?, anchorId: String?, title: String?) {
+        var resolvedUnit = targetUnit?.coerceIn(0, (totalUnits - 1).coerceAtLeast(0))
+        if (resolvedUnit == null && !anchorId.isNullOrBlank()) {
+            val byAnchorSec = content.sections.indexOfFirst { sec ->
+                sec.blocks.any { it.anchorId == anchorId }
+            }
+            if (byAnchorSec >= 0) resolvedUnit = byAnchorSec
+        }
+        if (resolvedUnit == null && !title.isNullOrBlank()) {
+            val clean = title.trim()
+            val byOutline = content.outline.firstOrNull {
+                it.title.trim().equals(clean, ignoreCase = true) ||
+                    it.title.trim().contains(clean, ignoreCase = true) ||
+                    clean.contains(it.title.trim(), ignoreCase = true)
+            }
+            if (byOutline != null) {
+                resolvedUnit = byOutline.unitIndex.coerceIn(0, (totalUnits - 1).coerceAtLeast(0))
+            } else {
+                val bySection = content.sections.indexOfFirst { sec ->
+                    sec.title.trim().equals(clean, ignoreCase = true) ||
+                        sec.title.trim().contains(clean, ignoreCase = true)
+                }
+                if (bySection >= 0) resolvedUnit = bySection
+            }
+        }
+        val finalUnit = (resolvedUnit ?: currentUnitIndex).coerceIn(0, (totalUnits - 1).coerceAtLeast(0))
+        currentUnitIndex = finalUnit
+        anchorJumpTarget = AnchorJumpTarget(unitIndex = finalUnit, anchorId = anchorId, title = title)
+        anchorJumpNonce++
     }
 
     LaunchedEffect(currentUnitIndex, isProseFormat) {
@@ -341,7 +415,7 @@ fun ReaderScreen(
             showTocSheet -> showTocSheet = false
             showTtsBar -> showTtsBar = false
             showBars -> showBars = false
-            else -> onBack()
+            else -> exitReaderWithSave()
         }
     }
 
@@ -439,6 +513,8 @@ fun ReaderScreen(
                             CodeReaderCanvas(
                                 content = content,
                                 settings = settings,
+                                initialLineOffset = currentOffset,
+                                onOffsetChanged = { currentOffset = it },
                                 onTapCenter = { showBars = !showBars }
                             )
                         }
@@ -451,9 +527,20 @@ fun ReaderScreen(
                                 settings = settings,
                                 ttsState = ttsState,
                                 currentUnitIndex = currentUnitIndex,
+                                initialOffset = currentOffset,
+                                anchorJumpTarget = anchorJumpTarget,
+                                anchorJumpNonce = anchorJumpNonce,
                                 pageTurnNonce = pageTurnNonce,
                                 pendingStep = pendingPageTurnStep,
                                 onUnitChanged = { currentUnitIndex = it },
+                                onOffsetChanged = { currentOffset = it },
+                                onTocLinkClick = { linkBlock ->
+                                    jumpToTarget(
+                                        targetUnit = linkBlock.linkUnitIndex,
+                                        anchorId = linkBlock.linkAnchorId,
+                                        title = linkBlock.text
+                                    )
+                                },
                                 onVisibleAnchorChanged = { visibleTtsAnchor = it },
                                 onTapZone = { gx, gy -> triggerEdgeTap(gx, gy) },
                                 onImageClick = { path -> previewImagePath = path },
@@ -601,7 +688,7 @@ fun ReaderScreen(
                                 .padding(horizontal = 6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            IconButton(onClick = onBack) {
+                            IconButton(onClick = { exitReaderWithSave() }) {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                                     contentDescription = "返回书架",
@@ -675,7 +762,11 @@ fun ReaderScreen(
                                 Slider(
                                     value = currentUnitIndex.toFloat(),
                                     onValueChange = { idx ->
-                                        currentUnitIndex = idx.roundToInt().coerceIn(0, totalUnits - 1)
+                                        val nextUnit = idx.roundToInt().coerceIn(0, totalUnits - 1)
+                                        if (nextUnit != currentUnitIndex) {
+                                            currentUnitIndex = nextUnit
+                                            currentOffset = 0
+                                        }
                                     },
                                     valueRange = 0f..(totalUnits - 1).toFloat(),
                                     modifier = Modifier.weight(1f)
@@ -1066,29 +1157,40 @@ fun ReaderScreen(
                 when (activeTab) {
                     0 -> LazyColumn(contentPadding = PaddingValues(16.dp)) {
                         itemsIndexed(content.outline) { _, node ->
-                            val active = node.unitIndex == currentUnitIndex
+                            val active = node.unitIndex == currentUnitIndex &&
+                                (node.anchorId == null || node.anchorId == anchorJumpTarget?.anchorId)
+                            val isTopLevel = node.level <= 1
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(if (active) paper.accentSoft else Color.Transparent)
                                     .clickable {
-                                        currentUnitIndex = node.unitIndex.coerceIn(0, totalUnits - 1)
+                                        jumpToTarget(
+                                            targetUnit = node.unitIndex,
+                                            anchorId = node.anchorId,
+                                            title = node.title
+                                        )
                                         showTocSheet = false
                                     }
                                     .padding(
                                         start = (10 + (node.level - 1) * 14).dp,
                                         end = 10.dp,
-                                        top = 12.dp,
-                                        bottom = 12.dp
+                                        top = if (isTopLevel) 13.dp else 10.dp,
+                                        bottom = if (isTopLevel) 13.dp else 10.dp
                                     ),
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
                                     text = node.title,
-                                    color = if (active) paper.accent else paper.ink,
-                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                    fontSize = 14.sp,
+                                    color = if (active) paper.accent else if (isTopLevel) paper.ink else paper.muted,
+                                    fontWeight = when {
+                                        active -> FontWeight.SemiBold
+                                        isTopLevel -> FontWeight.Medium
+                                        else -> FontWeight.Normal
+                                    },
+                                    fontSize = if (isTopLevel) 14.sp else 13.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
@@ -1536,9 +1638,14 @@ private fun ProseReaderCanvas(
     settings: ReaderSettings,
     ttsState: TtsPlaybackState,
     currentUnitIndex: Int,
+    initialOffset: Int,
+    anchorJumpTarget: AnchorJumpTarget?,
+    anchorJumpNonce: Int,
     pageTurnNonce: Int,
     pendingStep: Int,
     onUnitChanged: (Int) -> Unit,
+    onOffsetChanged: (Int) -> Unit,
+    onTocLinkClick: (DocumentBlock) -> Unit,
     onVisibleAnchorChanged: (VisibleTtsAnchor) -> Unit,
     onTapZone: (globalX: Float, globalY: Float) -> Unit,
     onImageClick: (String) -> Unit,
@@ -1585,11 +1692,19 @@ private fun ProseReaderCanvas(
                 )
             }
 
-            val initialPage = remember(pages) {
-                pages.indexOfFirst { it.sectionIndex >= currentUnitIndex }.coerceAtLeast(0)
+            val initialPage = remember(bookId) {
+                val secPages = pages.withIndex().filter { it.value.sectionIndex == currentUnitIndex }
+                if (secPages.isNotEmpty() && initialOffset > 0) {
+                    secPages.firstOrNull { initialOffset in it.value.startCharOffset..it.value.endCharOffset }?.index
+                        ?: secPages.lastOrNull { it.value.startCharOffset <= initialOffset }?.index
+                        ?: secPages.first().index
+                } else {
+                    pages.indexOfFirst { it.sectionIndex >= currentUnitIndex }.coerceAtLeast(0)
+                }
             }
             val pagerState = rememberPagerState(initialPage = initialPage) { pages.size.coerceAtLeast(1) }
-            var lastPaginatedCharOffset by remember(bookId) { mutableIntStateOf(0) }
+            var lastPaginatedCharOffset by remember(bookId) { mutableIntStateOf(initialOffset) }
+            var handledJumpNonce by remember(bookId) { mutableIntStateOf(anchorJumpNonce) }
 
             // Re-align page when pagination geometry changes (e.g. font size or margins adjusted)
             LaunchedEffect(pages) {
@@ -1597,7 +1712,9 @@ private fun ProseReaderCanvas(
                 val targetPage = if (secPages.isNotEmpty() && lastPaginatedCharOffset > 0) {
                     secPages.firstOrNull {
                         lastPaginatedCharOffset in it.value.startCharOffset..it.value.endCharOffset
-                    }?.index ?: secPages.first().index
+                    }?.index
+                        ?: secPages.lastOrNull { it.value.startCharOffset <= lastPaginatedCharOffset }?.index
+                        ?: secPages.first().index
                 } else {
                     pages.indexOfFirst { it.sectionIndex >= currentUnitIndex }
                         .coerceIn(0, (pages.size - 1).coerceAtLeast(0))
@@ -1607,10 +1724,47 @@ private fun ProseReaderCanvas(
                 }
             }
 
-            // Sync section changes from TOC / search / annotations to pager
+            // Explicit jump to a specific chapter / anchor / heading (e.g. TOC Drawer or in-book TOC link)
+            LaunchedEffect(anchorJumpNonce, pages) {
+                val target = anchorJumpTarget
+                if (anchorJumpNonce > handledJumpNonce && target != null && pages.isNotEmpty()) {
+                    handledJumpNonce = anchorJumpNonce
+                    val secPages = pages.withIndex().filter { it.value.sectionIndex == target.unitIndex }
+                    val matchedPage = if (secPages.isNotEmpty()) {
+                        val byAnchor = if (!target.anchorId.isNullOrBlank()) {
+                            secPages.firstOrNull { (_, slice) ->
+                                slice.blocks.any { it.anchorId == target.anchorId }
+                            }?.index
+                        } else null
+                        val cleanTitle = target.title?.trim().orEmpty()
+                        val byTitle = if (byAnchor == null && cleanTitle.length >= 2) {
+                            secPages.firstOrNull { (_, slice) ->
+                                slice.blocks.any { blk ->
+                                    blk.kind in setOf(BlockKind.HEADING_1, BlockKind.HEADING_2, BlockKind.HEADING_3) &&
+                                        (blk.text.trim().equals(cleanTitle, ignoreCase = true) ||
+                                            blk.text.trim().contains(cleanTitle, ignoreCase = true) ||
+                                            cleanTitle.contains(blk.text.trim(), ignoreCase = true))
+                                }
+                            }?.index
+                        } else null
+                        byAnchor ?: byTitle ?: secPages.first().index
+                    } else {
+                        pages.indexOfFirst { it.sectionIndex >= target.unitIndex }.coerceAtLeast(0)
+                    }
+                    if (matchedPage in pages.indices) {
+                        lastPaginatedCharOffset = pages[matchedPage].startCharOffset
+                        if (pagerState.currentPage != matchedPage) {
+                            pagerState.scrollToPage(matchedPage)
+                        }
+                        onOffsetChanged(pages[matchedPage].startCharOffset)
+                    }
+                }
+            }
+
+            // Sync section changes from scrubber / annotations to pager
             LaunchedEffect(currentUnitIndex) {
                 val activePageSection = pages.getOrNull(pagerState.currentPage)?.sectionIndex
-                if (activePageSection != currentUnitIndex) {
+                if (activePageSection != currentUnitIndex && handledJumpNonce == anchorJumpNonce) {
                     val targetPage = pages.indexOfFirst { it.sectionIndex >= currentUnitIndex }.coerceAtLeast(0)
                     if (targetPage in pages.indices) {
                         pagerState.scrollToPage(targetPage)
@@ -1618,17 +1772,16 @@ private fun ProseReaderCanvas(
                 }
             }
 
-            LaunchedEffect(pagerState.currentPage) {
-                val secIdx = pages.getOrNull(pagerState.currentPage)?.sectionIndex ?: 0
-                if (secIdx != currentUnitIndex) {
-                    onUnitChanged(secIdx)
-                }
-            }
-
-            // Keep track of currently visible page anchor for TTS start
+            // Track visible page, persist intra-section char offset, and keep TTS anchor up to date
             LaunchedEffect(pagerState.currentPage, pages) {
                 val slice = pages.getOrNull(pagerState.currentPage) ?: return@LaunchedEffect
+                if (slice.sectionIndex != currentUnitIndex) {
+                    onUnitChanged(slice.sectionIndex)
+                }
+                val isLastSliceOfSection = slice.pageInSection >= slice.sectionTotalPages && slice.sectionTotalPages > 1
+                val savedOffset = if (isLastSliceOfSection) slice.endCharOffset else slice.startCharOffset
                 lastPaginatedCharOffset = slice.startCharOffset
+                onOffsetChanged(savedOffset)
                 val anchorText = slice.blocks.firstOrNull { it.text.isNotBlank() }?.text
                 onVisibleAnchorChanged(
                     VisibleTtsAnchor(
@@ -1731,6 +1884,7 @@ private fun ProseReaderCanvas(
                                     paper = paper,
                                     onTap = { gx, gy -> onTapZone(gx, gy) },
                                     onImageClick = onImageClick,
+                                    onTocLinkClick = onTocLinkClick,
                                     onDoubleTap = { onParagraphQuickNote(slice.sectionIndex, block.text) },
                                     onEditAnnotation = onEditExistingAnnotation
                                 )
@@ -1759,7 +1913,6 @@ private fun ProseReaderCanvas(
         }
     } else {
         // Continuous Scroll Mode
-        val listState = rememberLazyListState()
         val section = content.sections.getOrNull(currentUnitIndex)
         val blockOffsets = remember(section) {
             if (section == null) {
@@ -1780,17 +1933,67 @@ private fun ProseReaderCanvas(
                 }
             }
         }
+        val initialScrollItem = remember(bookId) {
+            if (initialOffset > 0 && blockOffsets.isNotEmpty()) {
+                val bIdx = blockOffsets.indexOfLast { it <= initialOffset }.coerceAtLeast(0)
+                bIdx + 1
+            } else 0
+        }
+        val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialScrollItem)
+        var hasRestoredInitialScroll by remember(bookId) { mutableStateOf(false) }
+        var handledJumpNonce by remember(bookId) { mutableIntStateOf(anchorJumpNonce) }
 
-        LaunchedEffect(currentUnitIndex) {
-            listState.scrollToItem(0)
+        LaunchedEffect(currentUnitIndex, blockOffsets, anchorJumpNonce) {
+            val target = anchorJumpTarget
+            if (anchorJumpNonce > handledJumpNonce && target != null && target.unitIndex == currentUnitIndex) {
+                handledJumpNonce = anchorJumpNonce
+                hasRestoredInitialScroll = true
+                val blocks = section?.blocks.orEmpty()
+                val byAnchor = if (!target.anchorId.isNullOrBlank()) {
+                    blocks.indexOfFirst { it.anchorId == target.anchorId }.takeIf { it >= 0 }
+                } else null
+                val cleanTitle = target.title?.trim().orEmpty()
+                val byTitle = if (byAnchor == null && cleanTitle.length >= 2) {
+                    blocks.indexOfFirst { blk ->
+                        blk.kind in setOf(BlockKind.HEADING_1, BlockKind.HEADING_2, BlockKind.HEADING_3) &&
+                            (blk.text.trim().equals(cleanTitle, ignoreCase = true) ||
+                                blk.text.trim().contains(cleanTitle, ignoreCase = true) ||
+                                cleanTitle.contains(blk.text.trim(), ignoreCase = true))
+                    }.takeIf { it >= 0 }
+                } else null
+                val targetBlockIdx = byAnchor ?: byTitle
+                if (targetBlockIdx != null) {
+                    listState.scrollToItem(targetBlockIdx + 1)
+                    onOffsetChanged(blockOffsets.getOrElse(targetBlockIdx) { 0 })
+                } else {
+                    listState.scrollToItem(0)
+                    onOffsetChanged(0)
+                }
+            } else if (!hasRestoredInitialScroll) {
+                hasRestoredInitialScroll = true
+                if (initialOffset > 0 && blockOffsets.isNotEmpty()) {
+                    val bIdx = blockOffsets.indexOfLast { it <= initialOffset }.coerceAtLeast(0)
+                    listState.scrollToItem(bIdx + 1)
+                }
+            } else {
+                listState.scrollToItem(0)
+            }
         }
 
-        LaunchedEffect(listState.firstVisibleItemIndex, currentUnitIndex, section) {
+        LaunchedEffect(listState.firstVisibleItemIndex, listState.canScrollForward, currentUnitIndex, section, hasRestoredInitialScroll) {
             val blocks = section?.blocks.orEmpty()
             if (blocks.isEmpty()) {
                 onVisibleAnchorChanged(VisibleTtsAnchor(unitIndex = currentUnitIndex))
             } else {
                 val bIdx = (listState.firstVisibleItemIndex - 1).coerceIn(0, blocks.lastIndex)
+                val offset = if (!listState.canScrollForward && listState.firstVisibleItemIndex > 0) {
+                    section?.plainText?.length ?: blockOffsets.getOrElse(bIdx) { 0 }
+                } else {
+                    blockOffsets.getOrElse(bIdx) { 0 }
+                }
+                if (hasRestoredInitialScroll) {
+                    onOffsetChanged(offset)
+                }
                 onVisibleAnchorChanged(
                     VisibleTtsAnchor(
                         unitIndex = currentUnitIndex,
@@ -1903,6 +2106,7 @@ private fun ProseReaderCanvas(
                             paper = paper,
                             onTap = { gx, gy -> onTapZone(gx, gy) },
                             onImageClick = onImageClick,
+                            onTocLinkClick = onTocLinkClick,
                             onDoubleTap = { onParagraphQuickNote(currentUnitIndex, block.text) },
                             onEditAnnotation = onEditExistingAnnotation
                         )
@@ -1964,9 +2168,57 @@ private fun DocumentBlockItem(
     paper: PaperColors,
     onTap: (globalX: Float, globalY: Float) -> Unit,
     onImageClick: (String) -> Unit,
+    onTocLinkClick: (DocumentBlock) -> Unit,
     onDoubleTap: () -> Unit,
     onEditAnnotation: (AnnotationEntity) -> Unit
 ) {
+    if (block.kind == BlockKind.TOC_LINK) {
+        Surface(
+            onClick = { onTocLinkClick(block) },
+            color = paper.surface,
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, paper.border),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(3.dp)
+                            .height(16.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(paper.accent)
+                    )
+                    Text(
+                        text = block.text,
+                        fontSize = settings.fontSizeSp.sp,
+                        lineHeight = (settings.fontSizeSp * 1.45f).sp,
+                        fontFamily = fontFamily,
+                        fontWeight = FontWeight.Medium,
+                        color = paper.accent
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = block.linkUnitIndex?.let { "第${it + 1}节 ›" } ?: "跳转 ›",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = paper.muted
+                )
+            }
+        }
+        return
+    }
     if (block.kind == BlockKind.IMAGE) {
         val imgPath = block.imagePath
         var bitmap by remember(imgPath) { mutableStateOf<Bitmap?>(null) }
@@ -2172,7 +2424,7 @@ private fun DocumentBlockItem(
                     )
                 }
             }
-            BlockKind.BODY, BlockKind.IMAGE -> {
+            BlockKind.BODY, BlockKind.IMAGE, BlockKind.TOC_LINK -> {
                 Text(
                     text = annotatedText,
                     fontSize = settings.fontSizeSp.sp,
@@ -2257,7 +2509,7 @@ private fun paginateSections(
         val lines = ceil(weightedLen / charsPerLine).coerceAtLeast(1f)
         val extra = when (block.kind) {
             BlockKind.HEADING_1 -> 16f
-            BlockKind.QUOTE, BlockKind.CODE -> 24f
+            BlockKind.QUOTE, BlockKind.CODE, BlockKind.TOC_LINK -> 26f
             else -> 0f
         }
         return lines * effFontDp * lineHeightMult + paraSpacingDp + extra
@@ -2281,7 +2533,7 @@ private fun paginateSections(
             }
 
             val h = estimateBlockHeight(blk)
-            if (blk.kind == BlockKind.IMAGE || h <= availableHeightDp * 0.85f || blk.text.length < 180) {
+            if (blk.kind == BlockKind.IMAGE || blk.kind == BlockKind.TOC_LINK || h <= availableHeightDp * 0.85f || blk.text.length < 180) {
                 expandedBlocks.add(Triple(blk, blkStart, blkStart + blk.text.length))
             } else {
                 val chunks = ceil(h / (availableHeightDp * 0.72f)).toInt().coerceAtLeast(2)
@@ -2291,7 +2543,14 @@ private fun paginateSections(
                     val end = (pos + chunkLen).coerceAtMost(blk.text.length)
                     expandedBlocks.add(
                         Triple(
-                            DocumentBlock(blk.kind, blk.text.substring(pos, end), blk.imagePath),
+                            DocumentBlock(
+                                kind = blk.kind,
+                                text = blk.text.substring(pos, end),
+                                imagePath = blk.imagePath,
+                                anchorId = if (pos == 0) blk.anchorId else null,
+                                linkUnitIndex = blk.linkUnitIndex,
+                                linkAnchorId = blk.linkAnchorId
+                            ),
                             blkStart + pos,
                             blkStart + end
                         )
@@ -2726,9 +2985,18 @@ private fun SheetReaderCanvas(
 private fun CodeReaderCanvas(
     content: ParsedBookContent,
     settings: ReaderSettings,
+    initialLineOffset: Int,
+    onOffsetChanged: (Int) -> Unit,
     onTapCenter: () -> Unit
 ) {
     val paper = LocalPaperColors.current
+    val initialLine = initialLineOffset.coerceIn(0, (content.codeLines.size - 1).coerceAtLeast(0))
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialLine)
+
+    LaunchedEffect(listState.firstVisibleItemIndex) {
+        onOffsetChanged(listState.firstVisibleItemIndex)
+    }
+
     SelectionContainer(
         modifier = Modifier
             .fillMaxSize()
@@ -2737,6 +3005,7 @@ private fun CodeReaderCanvas(
             }
     ) {
         LazyColumn(
+            state = listState,
             contentPadding = PaddingValues(16.dp),
             modifier = Modifier.fillMaxSize()
         ) {

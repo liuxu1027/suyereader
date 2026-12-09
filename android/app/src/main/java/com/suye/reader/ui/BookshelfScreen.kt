@@ -89,6 +89,8 @@ enum class BookshelfCategory(val label: String) {
 fun BookshelfScreen(
     books: List<BookEntity>,
     currentTheme: ThemeMode,
+    isGridView: Boolean,
+    onToggleViewLayout: () -> Unit,
     onThemeChange: (ThemeMode) -> Unit,
     onImportClick: () -> Unit,
     onBookClick: (BookEntity) -> Unit,
@@ -99,7 +101,6 @@ fun BookshelfScreen(
     val paper = LocalPaperColors.current
     var selectedCategory by remember { mutableStateOf(BookshelfCategory.ALL) }
     var searchQuery by remember { mutableStateOf("") }
-    var isGridView by remember { mutableStateOf(true) }
 
     var renameTarget by remember { mutableStateOf<BookEntity?>(null) }
     var renameTitleDraft by remember { mutableStateOf("") }
@@ -177,7 +178,7 @@ fun BookshelfScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         IconButton(
-                            onClick = { isGridView = !isGridView },
+                            onClick = onToggleViewLayout,
                             modifier = Modifier.size(40.dp)
                         ) {
                             Icon(

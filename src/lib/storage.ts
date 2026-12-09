@@ -21,7 +21,10 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   ttsPitch: 1.0,
   ttsSleepMinutes: 0,
   ttsStopAfterChapter: false,
+  bookshelfLayout: 'grid',
 };
+
+let pendingProgressWrite: Promise<void> = Promise.resolve();
 
 export function loadSettings(): ReaderSettings {
   try {
@@ -63,6 +66,7 @@ function openDB(): Promise<IDBDatabase> {
 }
 
 export async function getAllBooks(): Promise<BookRecord[]> {
+  await pendingProgressWrite.catch(() => {});
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_BOOKS, 'readonly');
@@ -90,24 +94,29 @@ export async function saveBook(book: BookRecord, buffer?: ArrayBuffer): Promise<
   });
 }
 
-export async function updateBookProgress(
+export function updateBookProgress(
   bookId: string,
   patch: Partial<Pick<BookRecord, 'progress' | 'currentUnitIndex' | 'scrollRatio' | 'totalUnits' | 'lastReadAt'>>
 ): Promise<void> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_BOOKS, 'readwrite');
-    const store = tx.objectStore(STORE_BOOKS);
-    const getReq = store.get(bookId);
-    getReq.onsuccess = () => {
-      const existing = getReq.result as BookRecord | undefined;
-      if (existing) {
-        store.put({ ...existing, ...patch });
-      }
-    };
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  const run = async () => {
+    const db = await openDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_BOOKS, 'readwrite');
+      const store = tx.objectStore(STORE_BOOKS);
+      const getReq = store.get(bookId);
+      getReq.onsuccess = () => {
+        const existing = getReq.result as BookRecord | undefined;
+        if (existing) {
+          store.put({ ...existing, ...patch });
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  };
+  const next = pendingProgressWrite.then(run, run);
+  pendingProgressWrite = next;
+  return next;
 }
 
 export async function updateBookMetadata(

@@ -107,7 +107,14 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
     private val binder = LocalBinder()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var tts: TextToSpeech? = null
+    @Volatile
     private var ttsReady = false
+    @Volatile
+    private var pendingSpeakAfterInit = false
+    @Volatile
+    private var utteranceSeq = 0L
+    @Volatile
+    private var activeUtteranceId = ""
     private var mediaSession: MediaSession? = null
     private var audioManager: AudioManager? = null
     private var focusRequest: AudioFocusRequest? = null
@@ -148,6 +155,15 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
         return START_NOT_STICKY
     }
 
+    private fun initTtsEngine() {
+        ttsReady = false
+        runCatching {
+            tts?.stop()
+            tts?.shutdown()
+        }
+        tts = TextToSpeech(this, this)
+    }
+
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
             val res = tts?.setLanguage(Locale.SIMPLIFIED_CHINESE)
@@ -158,7 +174,7 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
                 override fun onStart(utteranceId: String?) {}
                 override fun onDone(utteranceId: String?) {
                     serviceScope.launch {
-                        if (!_state.value.isPlaying) return@launch
+                        if (!_state.value.isPlaying || utteranceId != activeUtteranceId) return@launch
                         val curIdx = _state.value.currentSentenceIndex
                         val nextIdx = curIdx + 1
                         if (nextIdx >= queue.size) {
@@ -170,6 +186,7 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
                         if (_state.value.stopAfterChapter && curItem != null && nextItem != null &&
                             curItem.unitIndex != nextItem.unitIndex
                         ) {
+                            activeUtteranceId = ""
                             _state.value = _state.value.copy(
                                 isPlaying = false,
                                 currentSentenceIndex = nextIdx,
@@ -178,6 +195,7 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
                                 currentSentenceText = nextItem.text,
                                 currentSentenceCharOffset = nextItem.charOffsetInUnit
                             )
+                            abandonAudioFocus()
                             updateMediaSessionAndNotification()
                             return@launch
                         }
@@ -185,12 +203,42 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
                     }
                 }
 
+                override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                    if (interrupted) return
+                    serviceScope.launch {
+                        if (utteranceId == activeUtteranceId && _state.value.isPlaying) {
+                            pausePlayback()
+                        }
+                    }
+                }
+
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
-                    serviceScope.launch { pausePlayback() }
+                    serviceScope.launch {
+                        if (utteranceId == activeUtteranceId && _state.value.isPlaying) {
+                            pausePlayback()
+                        }
+                    }
+                }
+
+                override fun onError(utteranceId: String?, errorCode: Int) {
+                    serviceScope.launch {
+                        if (utteranceId == activeUtteranceId && _state.value.isPlaying) {
+                            pausePlayback()
+                        }
+                    }
                 }
             })
             ttsReady = true
+            if ((pendingSpeakAfterInit || _state.value.isPlaying) && queue.isNotEmpty()) {
+                pendingPlayOnReadyDispatch()
+            }
+        }
+    }
+
+    private fun pendingPlayOnReadyDispatch() {
+        pendingSpeakAfterInit = false
+        serviceScope.launch {
             if (_state.value.isPlaying && queue.isNotEmpty()) {
                 speakAt(_state.value.currentSentenceIndex)
             }
@@ -279,12 +327,15 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
     fun resumeOrPlay() {
         if (queue.isEmpty()) return
         if (requestAudioFocus()) {
-            speakAt(_state.value.currentSentenceIndex)
+            val safeIdx = _state.value.currentSentenceIndex.coerceIn(0, (queue.size - 1).coerceAtLeast(0))
+            speakAt(safeIdx)
         }
     }
 
     fun speakAt(index: Int) {
         val item = queue.getOrNull(index) ?: return
+        val utteranceId = "suye_${++utteranceSeq}_$index"
+        activeUtteranceId = utteranceId
         _state.value = _state.value.copy(
             isPlaying = true,
             currentSentenceIndex = index,
@@ -293,26 +344,40 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
             currentSentenceText = item.text,
             currentSentenceCharOffset = item.charOffsetInUnit
         )
-        if (ttsReady) {
+        if (ttsReady && tts != null) {
             tts?.setSpeechRate(_state.value.speechRate.coerceIn(0.5f, 2.2f))
             tts?.setPitch(_state.value.pitch.coerceIn(0.6f, 1.5f))
             val params = Bundle().apply {
-                putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "suye_$index")
+                putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
             }
-            tts?.speak(item.text, TextToSpeech.QUEUE_FLUSH, params, "suye_$index")
+            val result = tts?.speak(item.text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+            if (result != TextToSpeech.SUCCESS) {
+                pendingSpeakAfterInit = true
+                initTtsEngine()
+            }
+        } else {
+            pendingSpeakAfterInit = true
+            if (tts == null) {
+                initTtsEngine()
+            }
         }
         startAsForeground()
         updateMediaSessionAndNotification()
     }
 
     fun pausePlayback() {
+        activeUtteranceId = ""
+        pendingSpeakAfterInit = false
         tts?.stop()
+        abandonAudioFocus()
         _state.value = _state.value.copy(isPlaying = false)
         updateMediaSessionAndNotification()
         stopForeground(STOP_FOREGROUND_DETACH)
     }
 
     fun stopPlayback() {
+        activeUtteranceId = ""
+        pendingSpeakAfterInit = false
         sleepJob?.cancel()
         tts?.stop()
         abandonAudioFocus()
@@ -374,6 +439,9 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
 
     private fun requestAudioFocus(): Boolean {
         val am = audioManager ?: return true
+        focusRequest?.let { oldReq ->
+            runCatching { am.abandonAudioFocusRequest(oldReq) }
+        }
         val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -381,6 +449,8 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             )
+            .setAcceptsDelayedFocusGain(true)
+            .setWillPauseWhenDucked(true)
             .setOnAudioFocusChangeListener { change ->
                 if (change == AudioManager.AUDIOFOCUS_LOSS ||
                     change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
@@ -390,11 +460,16 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
             }
             .build()
         focusRequest = req
-        return am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        val res = am.requestAudioFocus(req)
+        return res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED ||
+            res == AudioManager.AUDIOFOCUS_REQUEST_DELAYED
     }
 
     private fun abandonAudioFocus() {
-        focusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
+        focusRequest?.let { req ->
+            runCatching { audioManager?.abandonAudioFocusRequest(req) }
+        }
+        focusRequest = null
     }
 
     private fun startAsForeground() {

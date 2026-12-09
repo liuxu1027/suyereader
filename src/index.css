@@ -100,6 +100,14 @@
   word-break: break-word;
 }
 
+.reader-prose [id],
+.reader-prose h1,
+.reader-prose h2,
+.reader-prose h3,
+.reader-prose h4 {
+  scroll-margin-top: 76px;
+}
+
 .reader-prose h1,
 .reader-prose h2,
 .reader-prose h3,
@@ -226,8 +234,35 @@
 
 .reader-prose a {
   color: var(--paper-accent);
+  font-weight: 500;
   text-decoration: underline;
-  text-underline-offset: 3px;
+  text-underline-offset: 4px;
+  cursor: pointer;
+}
+
+.reader-prose a[data-suye-unit],
+.reader-prose nav a,
+.reader-prose li > a:only-child,
+.reader-prose p > a:only-child {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35em;
+  padding: 0.2em 0.55em;
+  margin: 0.12em 0;
+  border-radius: 0.45rem;
+  border-left: 3px solid var(--paper-accent);
+  background-color: var(--paper-surface);
+  color: var(--paper-accent);
+  font-weight: 600;
+  text-decoration: none;
+  transition: background-color 140ms ease, transform 140ms ease;
+}
+
+.reader-prose a[data-suye-unit]:hover,
+.reader-prose nav a:hover,
+.reader-prose li > a:only-child:hover,
+.reader-prose p > a:only-child:hover {
+  background-color: var(--paper-accent-soft);
 }
 
 .reader-highlight-amber {

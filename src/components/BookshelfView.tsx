@@ -33,6 +33,8 @@ interface BookshelfViewProps {
   onResetProgress: (bookId: string) => void;
   onDeleteBook: (bookId: string) => void;
   onThemeChange: (theme: ThemeMode) => void;
+  viewLayout: 'grid' | 'list';
+  onViewLayoutChange: (layout: 'grid' | 'list') => void;
   onOpenAndroidModal: () => void;
 }
 
@@ -122,12 +124,13 @@ export function BookshelfView({
   onResetProgress,
   onDeleteBook,
   onThemeChange,
+  viewLayout,
+  onViewLayoutChange,
   onOpenAndroidModal,
 }: BookshelfViewProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [category, setCategory] = useState<FormatCategory>('all');
   const [searchQuery, setSearchQuery] = useState('');
-  const [viewLayout, setViewLayout] = useState<'grid' | 'list'>('grid');
   const [isDragging, setIsDragging] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
@@ -325,7 +328,7 @@ export function BookshelfView({
             <div className="flex items-center gap-0.5 p-1 rounded-lg border border-[var(--paper-border)] bg-[var(--paper-surface)]">
               <button
                 type="button"
-                onClick={() => setViewLayout('grid')}
+                onClick={() => onViewLayoutChange('grid')}
                 className={`min-h-[34px] min-w-[34px] flex items-center justify-center rounded-md transition-colors ${
                   viewLayout === 'grid'
                     ? 'bg-[var(--paper-elevated)] text-[var(--paper-ink)] shadow-sm'
@@ -337,7 +340,7 @@ export function BookshelfView({
               </button>
               <button
                 type="button"
-                onClick={() => setViewLayout('list')}
+                onClick={() => onViewLayoutChange('list')}
                 className={`min-h-[34px] min-w-[34px] flex items-center justify-center rounded-md transition-colors ${
                   viewLayout === 'list'
                     ? 'bg-[var(--paper-elevated)] text-[var(--paper-ink)] shadow-sm'

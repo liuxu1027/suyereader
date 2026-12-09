@@ -229,6 +229,8 @@ object DocumentParser {
             ?: throw IllegalStateException("未找到 EPUB 清单文件。")
 
         val manifest = mutableMapOf<String, String>()
+        var navPath: String? = null
+        var ncxPath: String? = null
         val spine = mutableListOf<String>()
         var parsedTitle = fallbackTitle
         var parsedAuthor = fallbackAuthor
@@ -245,8 +247,17 @@ object DocumentParser {
                     "item" -> {
                         val id = parser.getAttributeValue(null, "id")
                         val href = parser.getAttributeValue(null, "href")
+                        val mediaType = parser.getAttributeValue(null, "media-type") ?: ""
+                        val props = parser.getAttributeValue(null, "properties") ?: ""
                         if (id != null && href != null) {
-                            manifest[id] = resolveRelative(opfPath, href)
+                            val resolved = resolveRelative(opfPath, href)
+                            manifest[id] = resolved
+                            if (props.split(Regex("\\s+")).contains("nav")) {
+                                navPath = resolved
+                            }
+                            if (mediaType.contains("ncx", ignoreCase = true) || resolved.endsWith(".ncx", ignoreCase = true)) {
+                                if (ncxPath == null) ncxPath = resolved
+                            }
                         }
                     }
                     "itemref" -> {
@@ -278,27 +289,66 @@ object DocumentParser {
             }
         }
 
-        val sections = mutableListOf<DocumentSection>()
-        spine.forEachIndexed { _, idRef ->
-            val path = manifest[idRef] ?: return@forEachIndexed
+        // First pass: collect readable spine chapters and build path -> unitIndex map for TOC & in-book link resolution
+        val spineItems = mutableListOf<Pair<String, String>>()
+        val pathToUnitIndex = mutableMapOf<String, Int>()
+        spine.forEach { idRef ->
+            val path = manifest[idRef] ?: return@forEach
             val htmlBytes = entries[path]
                 ?: entries.entries.firstOrNull { it.key.equals(path, ignoreCase = true) }?.value
-                ?: return@forEachIndexed
+                ?: return@forEach
             val htmlText = decodeSmartText(htmlBytes)
-            val (blocks, paragraphs) = extractHtmlBlocks(htmlText) { rawSrc ->
-                val cleanSrc = rawSrc.trim()
-                if (cleanSrc.startsWith("data:image/", ignoreCase = true)) {
-                    saveDataUriImage(cleanSrc, imgDir, dataCounter)
-                } else {
-                    val decoded = runCatching { URLDecoder.decode(cleanSrc, "UTF-8") }.getOrDefault(cleanSrc)
-                    val resolved = resolveRelative(path, decoded).lowercase()
-                    localImageMap[resolved]
-                        ?: localImageMap[decoded.removePrefix("/").lowercase()]
-                        ?: imageByNameFallback[resolved.substringAfterLast('/')]
-                }
+            val hasImg = Regex("(?is)<(?:img|image)\\b").containsMatchIn(htmlText)
+            val stripped = stripTags(
+                htmlText.replace(Regex("(?is)<(script|style|head)[^>]*>.*?</\\1>"), "")
+            )
+            if (stripped.isEmpty() && !hasImg) return@forEach
+            val unitIdx = spineItems.size
+            spineItems.add(path to htmlText)
+            val decodedPath = runCatching { URLDecoder.decode(path, "UTF-8") }.getOrDefault(path)
+            pathToUnitIndex[path.lowercase()] = unitIdx
+            pathToUnitIndex[decodedPath.lowercase()] = unitIdx
+        }
+
+        fun resolveEpubLink(basePath: String, rawHref: String): Pair<Int?, String?> {
+            val trimmed = rawHref.trim()
+            if (trimmed.isEmpty() ||
+                trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true) ||
+                trimmed.startsWith("mailto:", ignoreCase = true)
+            ) {
+                return null to null
             }
+            val fragment = trimmed.substringAfter("#", "").trim().takeIf { it.isNotEmpty() }
+            if (trimmed.startsWith("#")) {
+                return pathToUnitIndex[basePath.lowercase()] to fragment
+            }
+            val decoded = runCatching { URLDecoder.decode(trimmed, "UTF-8") }.getOrDefault(trimmed)
+            val resolved = resolveRelative(basePath, decoded).lowercase()
+            val unitIdx = pathToUnitIndex[resolved]
+                ?: pathToUnitIndex[decoded.substringBefore("#").removePrefix("/").lowercase()]
+            return unitIdx to fragment
+        }
+
+        val sections = mutableListOf<DocumentSection>()
+        spineItems.forEach { (path, htmlText) ->
+            val (blocks, paragraphs) = extractHtmlBlocks(
+                rawHtml = htmlText,
+                linkResolver = { rawHref -> resolveEpubLink(path, rawHref) },
+                imageResolver = { rawSrc ->
+                    val cleanSrc = rawSrc.trim()
+                    if (cleanSrc.startsWith("data:image/", ignoreCase = true)) {
+                        saveDataUriImage(cleanSrc, imgDir, dataCounter)
+                    } else {
+                        val decoded = runCatching { URLDecoder.decode(cleanSrc, "UTF-8") }.getOrDefault(cleanSrc)
+                        val resolved = resolveRelative(path, decoded).lowercase()
+                        localImageMap[resolved]
+                            ?: localImageMap[decoded.removePrefix("/").lowercase()]
+                            ?: imageByNameFallback[resolved.substringAfterLast('/')]
+                    }
+                }
+            )
             val plain = paragraphs.joinToString("\n\n")
-            if (plain.isEmpty() && blocks.none { it.kind == BlockKind.IMAGE }) return@forEachIndexed
             val heading = blocks.firstOrNull {
                 it.kind == BlockKind.HEADING_1 || it.kind == BlockKind.HEADING_2
             }?.text?.take(42) ?: paragraphs.firstOrNull()?.take(36) ?: "第 ${sections.size + 1} 章"
@@ -316,19 +366,149 @@ object DocumentParser {
             sections.add(DocumentSection(title = parsedTitle, paragraphs = listOf("未能提取章节正文。"), plainText = ""))
         }
 
-        val outline = sections.mapIndexed { index, sec ->
-            OutlineNode(title = sec.title, level = 1, unitIndex = index)
+        val navBytes = navPath?.let { p ->
+            entries[p] ?: entries.entries.firstOrNull { it.key.equals(p, ignoreCase = true) }?.value
         }
+        val ncxBytes = ncxPath?.let { p ->
+            entries[p] ?: entries.entries.firstOrNull { it.key.equals(p, ignoreCase = true) }?.value
+        }
+        val parsedOutline = when {
+            navPath != null && navBytes != null ->
+                parseEpubNavOutline(navBytes) { href -> resolveEpubLink(navPath, href) }
+            ncxPath != null && ncxBytes != null ->
+                parseEpubNcxOutline(ncxBytes) { src -> resolveEpubLink(ncxPath, src) }
+            else -> emptyList()
+        }
+
+        val headingFallbackOutline = mutableListOf<OutlineNode>()
+        if (parsedOutline.isEmpty()) {
+            sections.forEachIndexed { sIdx, sec ->
+                val secHeadings = sec.blocks.filter {
+                    it.kind == BlockKind.HEADING_1 || it.kind == BlockKind.HEADING_2 || it.kind == BlockKind.HEADING_3
+                }
+                if (secHeadings.isNotEmpty()) {
+                    secHeadings.forEach { blk ->
+                        val lvl = when (blk.kind) {
+                            BlockKind.HEADING_1 -> 1
+                            BlockKind.HEADING_2 -> 2
+                            else -> 3
+                        }
+                        headingFallbackOutline.add(OutlineNode(blk.text, lvl, sIdx, blk.anchorId))
+                    }
+                } else {
+                    headingFallbackOutline.add(OutlineNode(sec.title, 1, sIdx))
+                }
+            }
+        }
+
+        val finalOutline = parsedOutline.ifEmpty { headingFallbackOutline }
+            .ifEmpty { sections.mapIndexed { index, sec -> OutlineNode(sec.title, 1, index) } }
 
         return ParsedBookContent(
             format = DocumentFormat.EPUB,
             title = parsedTitle,
             author = parsedAuthor,
-            outline = outline,
+            outline = finalOutline,
             sections = sections,
             plainChunks = sections.map { it.title to it.plainText },
             cleanup = { runCatching { imgDir.deleteRecursively() } }
         )
+    }
+
+    private fun parseEpubNavOutline(
+        navBytes: ByteArray,
+        linkResolver: (String) -> Pair<Int?, String?>
+    ): List<OutlineNode> {
+        val html = decodeSmartText(navBytes)
+        val tocNavMatch = Regex("(?is)<nav\\b[^>]*(?:epub:type\\s*=\\s*[\"']toc[\"']|id\\s*=\\s*[\"']toc[\"'])[^>]*>(.*?)</nav>").find(html)
+            ?: Regex("(?is)<nav\\b[^>]*>(.*?)</nav>").find(html)
+            ?: return emptyList()
+        val body = tocNavMatch.groupValues[1]
+        val tokens = Regex("(?is)<ol\\b[^>]*>|</ol>|<ul\\b[^>]*>|</ul>|<a\\b([^>]*)>(.*?)</a>")
+        val nodes = mutableListOf<OutlineNode>()
+        var listDepth = 0
+        for (m in tokens.findAll(body)) {
+            val tag = m.value.lowercase()
+            when {
+                tag.startsWith("<ol") || tag.startsWith("<ul") -> listDepth++
+                tag.startsWith("</ol") || tag.startsWith("</ul") -> if (listDepth > 0) listDepth--
+                else -> {
+                    val attrs = m.groupValues[1]
+                    val label = stripTags(m.groupValues[2])
+                    val href = Regex("(?is)\\bhref\\s*=\\s*[\"']([^\"']+)[\"']").find(attrs)?.groupValues?.get(1)
+                    if (label.isNotEmpty() && !href.isNullOrBlank()) {
+                        val (unitIdx, anchorId) = linkResolver(href)
+                        if (unitIdx != null) {
+                            nodes.add(
+                                OutlineNode(
+                                    title = label,
+                                    level = listDepth.coerceIn(1, 3),
+                                    unitIndex = unitIdx,
+                                    anchorId = anchorId
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return nodes
+    }
+
+    private fun parseEpubNcxOutline(
+        ncxBytes: ByteArray,
+        linkResolver: (String) -> Pair<Int?, String?>
+    ): List<OutlineNode> {
+        val nodes = mutableListOf<OutlineNode>()
+        runCatching {
+            val parser = Xml.newPullParser()
+            parser.setInput(ByteArrayInputStream(ncxBytes), "UTF-8")
+            var depth = 0
+            var inNavLabel = false
+            var currentLabel = ""
+            var currentSrc = ""
+            var event = parser.eventType
+            while (event != XmlPullParser.END_DOCUMENT) {
+                when (event) {
+                    XmlPullParser.START_TAG -> {
+                        when (parser.name) {
+                            "navPoint" -> {
+                                if (currentLabel.isNotEmpty() && currentSrc.isNotEmpty()) {
+                                    val (uIdx, anchor) = linkResolver(currentSrc)
+                                    if (uIdx != null) {
+                                        nodes.add(OutlineNode(currentLabel, depth.coerceIn(1, 3), uIdx, anchor))
+                                    }
+                                    currentLabel = ""
+                                    currentSrc = ""
+                                }
+                                depth++
+                            }
+                            "navLabel" -> inNavLabel = true
+                            "text" -> if (inNavLabel) currentLabel = parser.nextText().trim()
+                            "content" -> currentSrc = parser.getAttributeValue(null, "src").orEmpty()
+                        }
+                    }
+                    XmlPullParser.END_TAG -> {
+                        when (parser.name) {
+                            "navLabel" -> inNavLabel = false
+                            "navPoint" -> {
+                                if (currentLabel.isNotEmpty() && currentSrc.isNotEmpty()) {
+                                    val (uIdx, anchor) = linkResolver(currentSrc)
+                                    if (uIdx != null) {
+                                        nodes.add(OutlineNode(currentLabel, depth.coerceIn(1, 3), uIdx, anchor))
+                                    }
+                                    currentLabel = ""
+                                    currentSrc = ""
+                                }
+                                if (depth > 0) depth--
+                            }
+                        }
+                    }
+                }
+                event = parser.next()
+            }
+        }
+        return nodes
     }
 
     private fun parseContainerOpfPath(bytes: ByteArray): String? {
@@ -467,14 +647,17 @@ object DocumentParser {
                                 currentStyle.contains("Quote", ignoreCase = true) -> BlockKind.QUOTE
                                 else -> BlockKind.BODY
                             }
-                            blocks.add(DocumentBlock(kind = kind, text = line))
-                            if (kind == BlockKind.HEADING_1 || kind == BlockKind.HEADING_2 || kind == BlockKind.HEADING_3) {
+                            val headingAnchor = if (kind == BlockKind.HEADING_1 || kind == BlockKind.HEADING_2 || kind == BlockKind.HEADING_3) {
+                                "docx-h-${blocks.size}"
+                            } else null
+                            blocks.add(DocumentBlock(kind = kind, text = line, anchorId = headingAnchor))
+                            if (headingAnchor != null) {
                                 val lvl = when (kind) {
                                     BlockKind.HEADING_1 -> 1
                                     BlockKind.HEADING_2 -> 2
                                     else -> 3
                                 }
-                                outline.add(OutlineNode(title = line, level = lvl, unitIndex = 0))
+                                outline.add(OutlineNode(title = line, level = lvl, unitIndex = 0, anchorId = headingAnchor))
                             }
                         }
                         pendingParaImages.forEach { imgPath ->
@@ -766,6 +949,7 @@ object DocumentParser {
 
     internal fun extractHtmlBlocks(
         rawHtml: String,
+        linkResolver: (String) -> Pair<Int?, String?> = { null to null },
         imageResolver: (String) -> String? = { null }
     ): Pair<List<DocumentBlock>, List<String>> {
         val cleanedHtml = rawHtml
@@ -778,7 +962,31 @@ object DocumentParser {
             "\n@@IMG@@$src@@ALT@@插图@@ENDIMG@@\n"
         }
 
-        val tagged = svgResolved
+        val withAnchors = svgResolved
+            .replace(Regex("(?is)<(p|div|li|span|section|dt|dd)\\b([^>]*)>")) { m ->
+                val attrs = m.groupValues[2]
+                val idVal = Regex("(?is)\\b(?:id|name)\\s*=\\s*[\"']([^\"']+)[\"']").find(attrs)?.groupValues?.get(1)?.trim()
+                if (!idVal.isNullOrEmpty()) "@@ANCHOR@@$idVal@@ENDANCHOR@@${m.value}" else m.value
+            }
+            .replace(Regex("(?is)<a\\b([^>]*)>(.*?)</a>")) { m ->
+                val attrs = m.groupValues[1]
+                val inner = m.groupValues[2]
+                val idVal = Regex("(?is)\\b(?:id|name)\\s*=\\s*[\"']([^\"']+)[\"']").find(attrs)?.groupValues?.get(1)?.trim()
+                val hrefVal = Regex("(?is)\\bhref\\s*=\\s*[\"']([^\"']+)[\"']").find(attrs)?.groupValues?.get(1)?.replace("&amp;", "&")?.trim()
+                val fileposVal = Regex("(?is)\\bfilepos\\s*=\\s*[\"']?(\\d+)[\"']?").find(attrs)?.groupValues?.get(1)?.trim()
+                val target = hrefVal ?: fileposVal?.let { "filepos:$it" }
+                val label = stripTags(inner)
+                val anchorPrefix = if (!idVal.isNullOrEmpty()) "@@ANCHOR@@$idVal@@ENDANCHOR@@" else ""
+                if (!target.isNullOrEmpty() && label.isNotEmpty()) {
+                    val safeTarget = target.replace("@@", "")
+                    val safeLabel = label.replace("@@", "")
+                    "$anchorPrefix@@LINK_INLINE@@$safeTarget@@LBL@@$safeLabel@@ENDLINK_INLINE@@"
+                } else {
+                    "$anchorPrefix$inner"
+                }
+            }
+
+        val tagged = withAnchors
             .replace(Regex("(?is)<img\\b([^>]*)>")) { match ->
                 val attrs = match.groupValues[1]
                 val srcMatch = Regex("(?is)(?:\\bsrc|\\bdata-src|\\bxlink:href)\\s*=\\s*[\"']([^\"']+)[\"']").find(attrs)
@@ -787,43 +995,160 @@ object DocumentParser {
                 val alt = altMatch?.groupValues?.get(1)?.trim().orEmpty()
                 if (src.isNotEmpty()) "\n@@IMG@@$src@@ALT@@$alt@@ENDIMG@@\n" else ""
             }
-            .replace(Regex("(?is)<h1[^>]*>(.*?)</h1>")) { "\n@@H1@@" + stripTags(it.groupValues[1]) + "\n" }
-            .replace(Regex("(?is)<h2[^>]*>(.*?)</h2>")) { "\n@@H2@@" + stripTags(it.groupValues[1]) + "\n" }
-            .replace(Regex("(?is)<h[3-6][^>]*>(.*?)</h[3-6]>")) { "\n@@H3@@" + stripTags(it.groupValues[1]) + "\n" }
-            .replace(Regex("(?is)<blockquote[^>]*>(.*?)</blockquote>")) { "\n@@QUOTE@@" + stripTags(it.groupValues[1]) + "\n" }
-            .replace(Regex("(?is)<pre[^>]*>(.*?)</pre>")) { "\n@@CODE@@" + stripTags(it.groupValues[1]) + "\n" }
+            .replace(Regex("(?is)<h1\\b([^>]*)>(.*?)</h1>")) { m ->
+                val idVal = Regex("(?is)\\b(?:id|name)\\s*=\\s*[\"']([^\"']+)[\"']").find(m.groupValues[1])?.groupValues?.get(1)?.trim().orEmpty()
+                "\n@@H1@@[id=$idVal]" + stripLinkMarkers(stripTags(m.groupValues[2])) + "\n"
+            }
+            .replace(Regex("(?is)<h2\\b([^>]*)>(.*?)</h2>")) { m ->
+                val idVal = Regex("(?is)\\b(?:id|name)\\s*=\\s*[\"']([^\"']+)[\"']").find(m.groupValues[1])?.groupValues?.get(1)?.trim().orEmpty()
+                "\n@@H2@@[id=$idVal]" + stripLinkMarkers(stripTags(m.groupValues[2])) + "\n"
+            }
+            .replace(Regex("(?is)<h[3-6]\\b([^>]*)>(.*?)</h[3-6]>")) { m ->
+                val idVal = Regex("(?is)\\b(?:id|name)\\s*=\\s*[\"']([^\"']+)[\"']").find(m.groupValues[1])?.groupValues?.get(1)?.trim().orEmpty()
+                "\n@@H3@@[id=$idVal]" + stripLinkMarkers(stripTags(m.groupValues[2])) + "\n"
+            }
+            .replace(Regex("(?is)<blockquote[^>]*>(.*?)</blockquote>")) {
+                "\n@@QUOTE@@" + stripLinkMarkers(stripTags(it.groupValues[1])) + "\n"
+            }
+            .replace(Regex("(?is)<pre[^>]*>(.*?)</pre>")) {
+                "\n@@CODE@@" + stripLinkMarkers(stripTags(it.groupValues[1])) + "\n"
+            }
+            .replace(Regex("(?is)<br\\s*/?>"), "\n")
+            .replace(Regex("(?is)</(?:p|div|li|dt|dd|tr)>"), "\n</p>")
 
         val plain = Html.fromHtml(tagged, Html.FROM_HTML_MODE_COMPACT).toString()
         val blocks = mutableListOf<DocumentBlock>()
         val paragraphs = mutableListOf<String>()
+        var pendingAnchor: String? = null
+        val anchorRegex = Regex("@@ANCHOR@@(.*?)@@ENDANCHOR@@")
+        val linkRegex = Regex("@@LINK_INLINE@@(.*?)@@LBL@@(.*?)@@ENDLINK_INLINE@@")
 
         plain.split(Regex("\n+")).forEach { rawLine ->
-            val line = rawLine.trim()
+            var line = rawLine.trim()
             if (line.isEmpty()) return@forEach
+
+            val anchorMatches = anchorRegex.findAll(line).toList()
+            if (anchorMatches.isNotEmpty() && pendingAnchor == null) {
+                pendingAnchor = anchorMatches.first().groupValues[1].trim().takeIf { it.isNotEmpty() }
+            }
+            line = anchorRegex.replace(line, "").trim()
+            if (line.isEmpty()) return@forEach
+
             if (line.startsWith("@@IMG@@")) {
                 val imgPayload = line.removePrefix("@@IMG@@").removeSuffix("@@ENDIMG@@")
                 val srcPart = imgPayload.substringBefore("@@ALT@@").trim()
                 val altPart = imgPayload.substringAfter("@@ALT@@", "").trim()
                 val localPath = imageResolver(srcPart)
                 if (!localPath.isNullOrBlank()) {
-                    blocks.add(DocumentBlock(kind = BlockKind.IMAGE, text = altPart, imagePath = localPath))
+                    blocks.add(
+                        DocumentBlock(
+                            kind = BlockKind.IMAGE,
+                            text = altPart,
+                            imagePath = localPath,
+                            anchorId = pendingAnchor
+                        )
+                    )
+                    pendingAnchor = null
                 }
                 return@forEach
             }
-            val (kind, text) = when {
-                line.startsWith("@@H1@@") -> BlockKind.HEADING_1 to line.removePrefix("@@H1@@").trim()
-                line.startsWith("@@H2@@") -> BlockKind.HEADING_2 to line.removePrefix("@@H2@@").trim()
-                line.startsWith("@@H3@@") -> BlockKind.HEADING_3 to line.removePrefix("@@H3@@").trim()
-                line.startsWith("@@QUOTE@@") -> BlockKind.QUOTE to line.removePrefix("@@QUOTE@@").trim()
-                line.startsWith("@@CODE@@") -> BlockKind.CODE to line.removePrefix("@@CODE@@").trim()
-                else -> BlockKind.BODY to line
+
+            if (line.startsWith("@@H1@@") || line.startsWith("@@H2@@") || line.startsWith("@@H3@@")) {
+                val kind = when {
+                    line.startsWith("@@H1@@") -> BlockKind.HEADING_1
+                    line.startsWith("@@H2@@") -> BlockKind.HEADING_2
+                    else -> BlockKind.HEADING_3
+                }
+                val rest = line.substringAfter("@@H1@@")
+                    .let { if (line.startsWith("@@H2@@")) line.substringAfter("@@H2@@") else it }
+                    .let { if (line.startsWith("@@H3@@")) line.substringAfter("@@H3@@") else it }
+                val inlineId = Regex("^\\[id=([^\\]]*)\\]").find(rest)?.groupValues?.get(1)?.trim().orEmpty()
+                val cleanHeading = stripLinkMarkers(rest.replace(Regex("^\\[id=[^\\]]*\\]"), "")).trim()
+                val resolvedAnchor = inlineId.ifEmpty { pendingAnchor } ?: "h-auto-${blocks.size}"
+                pendingAnchor = null
+                if (cleanHeading.isNotEmpty()) {
+                    blocks.add(DocumentBlock(kind = kind, text = cleanHeading, anchorId = resolvedAnchor))
+                    paragraphs.add(cleanHeading)
+                }
+                return@forEach
             }
-            if (text.isNotEmpty()) {
-                blocks.add(DocumentBlock(kind = kind, text = text))
-                paragraphs.add(text)
+
+            if (line.startsWith("@@QUOTE@@") || line.startsWith("@@CODE@@")) {
+                val kind = if (line.startsWith("@@QUOTE@@")) BlockKind.QUOTE else BlockKind.CODE
+                val prefix = if (kind == BlockKind.QUOTE) "@@QUOTE@@" else "@@CODE@@"
+                val bodyText = stripLinkMarkers(line.removePrefix(prefix)).trim()
+                val anchor = pendingAnchor
+                pendingAnchor = null
+                if (bodyText.isNotEmpty()) {
+                    blocks.add(DocumentBlock(kind = kind, text = bodyText, anchorId = anchor))
+                    paragraphs.add(bodyText)
+                }
+                return@forEach
+            }
+
+            // Check if line represents clickable TOC / navigation link(s)
+            val linkMatches = linkRegex.findAll(line).toList()
+            if (linkMatches.isNotEmpty()) {
+                val nonLinkText = linkRegex.replace(line, "").trim()
+                val totalLinkChars = linkMatches.sumOf { it.groupValues[2].trim().length }
+                val treatAsTocLinks = nonLinkText.length <= 10 || totalLinkChars >= nonLinkText.length
+                if (treatAsTocLinks) {
+                    val anchor = pendingAnchor
+                    pendingAnchor = null
+                    if (linkMatches.size == 1) {
+                        val m = linkMatches.first()
+                        val target = m.groupValues[1].trim()
+                        val label = line.replace(m.value, m.groupValues[2].trim()).let { linkRegex.replace(it, "$2") }.trim()
+                        val (destUnit, destAnchor) = linkResolver(target)
+                        if (label.isNotEmpty()) {
+                            blocks.add(
+                                DocumentBlock(
+                                    kind = BlockKind.TOC_LINK,
+                                    text = label,
+                                    anchorId = anchor,
+                                    linkUnitIndex = destUnit,
+                                    linkAnchorId = destAnchor ?: target.takeIf { it.startsWith("#") || it.startsWith("filepos:") }
+                                )
+                            )
+                            paragraphs.add(label)
+                        }
+                    } else {
+                        linkMatches.forEachIndexed { idx, m ->
+                            val target = m.groupValues[1].trim()
+                            val label = m.groupValues[2].trim()
+                            val (destUnit, destAnchor) = linkResolver(target)
+                            if (label.isNotEmpty()) {
+                                blocks.add(
+                                    DocumentBlock(
+                                        kind = BlockKind.TOC_LINK,
+                                        text = label,
+                                        anchorId = if (idx == 0) anchor else null,
+                                        linkUnitIndex = destUnit,
+                                        linkAnchorId = destAnchor ?: target.takeIf { it.startsWith("#") || it.startsWith("filepos:") }
+                                    )
+                                )
+                                paragraphs.add(label)
+                            }
+                        }
+                    }
+                    return@forEach
+                }
+            }
+
+            val cleanBody = stripLinkMarkers(line).trim()
+            val anchor = pendingAnchor
+            pendingAnchor = null
+            if (cleanBody.isNotEmpty()) {
+                blocks.add(DocumentBlock(kind = BlockKind.BODY, text = cleanBody, anchorId = anchor))
+                paragraphs.add(cleanBody)
             }
         }
         return blocks to paragraphs
+    }
+
+    private fun stripLinkMarkers(text: String): String {
+        return text.replace(Regex("@@LINK_INLINE@@.*?@@LBL@@(.*?)@@ENDLINK_INLINE@@"), "$1")
+            .replace(Regex("@@ANCHOR@@.*?@@ENDANCHOR@@"), "")
     }
 
     private fun stripTags(fragment: String): String {
@@ -893,8 +1218,9 @@ object DocumentParser {
                 trimmed.startsWith("###") -> {
                     val heading = trimmed.dropWhile { it == '#' }.trim()
                     if (heading.isNotEmpty()) {
-                        outline.add(OutlineNode(heading, 3, sections.size))
-                        currentBlocks.add(DocumentBlock(BlockKind.HEADING_3, heading))
+                        val anchor = "md-h-${sections.size}-${currentBlocks.size}"
+                        outline.add(OutlineNode(heading, 3, sections.size, anchor))
+                        currentBlocks.add(DocumentBlock(BlockKind.HEADING_3, heading, anchorId = anchor))
                         currentParagraphs.add(heading)
                     }
                 }
@@ -907,16 +1233,18 @@ object DocumentParser {
                         if (h2Count >= 2) {
                             currentSectionTitle = heading
                         }
-                        outline.add(OutlineNode(heading, 2, sections.size))
-                        currentBlocks.add(DocumentBlock(BlockKind.HEADING_2, heading))
+                        val anchor = "md-h-${sections.size}-${currentBlocks.size}"
+                        outline.add(OutlineNode(heading, 2, sections.size, anchor))
+                        currentBlocks.add(DocumentBlock(BlockKind.HEADING_2, heading, anchorId = anchor))
                         currentParagraphs.add(heading)
                     }
                 }
                 trimmed.startsWith("#") -> {
                     val heading = trimmed.dropWhile { it == '#' }.trim()
                     if (heading.isNotEmpty()) {
-                        outline.add(OutlineNode(heading, 1, sections.size))
-                        currentBlocks.add(DocumentBlock(BlockKind.HEADING_1, heading))
+                        val anchor = "md-h-${sections.size}-${currentBlocks.size}"
+                        outline.add(OutlineNode(heading, 1, sections.size, anchor))
+                        currentBlocks.add(DocumentBlock(BlockKind.HEADING_1, heading, anchorId = anchor))
                         currentParagraphs.add(heading)
                     }
                 }
@@ -1047,18 +1375,37 @@ object DocumentParser {
         val raw = decodeSmartText(readBytes(context, uri))
         val imgDir = File(context.cacheDir, "html_imgs_${System.currentTimeMillis()}").apply { mkdirs() }
         val dataCounter = intArrayOf(0)
-        val (blocks, paras) = extractHtmlBlocks(raw) { src ->
-            saveDataUriImage(src, imgDir, dataCounter)
-        }
+        val htmlBlocksAndParas = extractHtmlBlocks(
+            rawHtml = raw,
+            linkResolver = { rawHref ->
+                val trimmedHref = rawHref.trim()
+                if (trimmedHref.startsWith("#") && trimmedHref.length > 1) {
+                    0 to trimmedHref.removePrefix("#")
+                } else {
+                    null to null
+                }
+            },
+            imageResolver = { src ->
+                saveDataUriImage(src, imgDir, dataCounter)
+            }
+        )
+        val blocks = htmlBlocksAndParas.first
+        val paras = htmlBlocksAndParas.second
         val plain = paras.joinToString("\n\n")
         return ParsedBookContent(
             format = DocumentFormat.HTML,
             title = title,
             author = author,
             outline = blocks.filter {
-                it.kind == BlockKind.HEADING_1 || it.kind == BlockKind.HEADING_2
-            }.map { OutlineNode(it.text, if (it.kind == BlockKind.HEADING_1) 1 else 2, 0) }
-                .ifEmpty { listOf(OutlineNode(title, 1, 0)) },
+                it.kind == BlockKind.HEADING_1 || it.kind == BlockKind.HEADING_2 || it.kind == BlockKind.HEADING_3
+            }.map {
+                val lvl = when (it.kind) {
+                    BlockKind.HEADING_1 -> 1
+                    BlockKind.HEADING_2 -> 2
+                    else -> 3
+                }
+                OutlineNode(it.text, lvl, 0, it.anchorId)
+            }.ifEmpty { listOf(OutlineNode(title, 1, 0)) },
             sections = listOf(DocumentSection(title, paras, plain, blocks)),
             plainChunks = listOf("网页正文" to plain),
             cleanup = { runCatching { imgDir.deleteRecursively() } }
