@@ -17,6 +17,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGesture
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,9 +26,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -93,6 +96,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -108,6 +112,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.platform.TextToolbar
@@ -245,6 +250,18 @@ fun ReaderScreen(
     var noteComposer by remember { mutableStateOf<NoteComposerState?>(null) }
     var activeSelectionPayload by remember { mutableStateOf<SelectionToolbarPayload?>(null) }
     var readerViewportWidthPx by remember { mutableIntStateOf(1080) }
+
+    // Edge-swipe reading adjustments: left edge = brightness, right edge = font size.
+    // Kept in step with the latest settings so drag callbacks never use a stale copy.
+    val latestSettings by rememberUpdatedState(settings)
+    var edgeHint by remember { mutableStateOf<String?>(null) }
+    var dragBrightness by remember { mutableFloatStateOf(1f) }
+    var dragFontSize by remember { mutableFloatStateOf(18f) }
+    // Gestures stay off while any sheet / composer / selection toolbar is open, so a
+    // vertical drag there never leaks into a brightness or font-size change.
+    val edgeGesturesEnabled =
+        !showTypographySheet && !showTocSheet && noteComposer == null && activeSelectionPayload == null
+    val screenHeight = LocalConfiguration.current.screenHeightDp.dp
 
     val customToolbar = remember {
         SuyeCustomTextToolbar(
@@ -408,6 +425,88 @@ fun ReaderScreen(
                             )
                         }
                     }
+                }
+            }
+
+            // In-app brightness dimming (left-edge swipe). Plain overlay with no pointer
+            // input, so taps and page turns pass straight through to the canvas below.
+            val dimAlpha = (1f - settings.brightness).coerceIn(0f, 0.7f)
+            if (dimAlpha > 0f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = dimAlpha))
+                )
+            }
+
+            // Edge-swipe zones: left edge adjusts brightness, right edge adjusts font size.
+            // detectVerticalDragGesture only claims the gesture once vertical touch slop
+            // is passed, so taps (page turn) and horizontal swipes still reach the
+            // canvas and the top/bottom bars (which sit above these strips) untouched.
+            // 240dp of drag covers the whole range (brightness 0.3..1.0, font size
+            // 14..28sp); drag up to increase, down to decrease.
+            if (edgeGesturesEnabled) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .fillMaxHeight()
+                        .width(48.dp)
+                        .pointerInput(Unit) {
+                            detectVerticalDragGesture(
+                                onDragStart = {
+                                    dragBrightness = latestSettings.brightness
+                                    edgeHint = "亮度 ${(dragBrightness * 100).roundToInt()}%"
+                                },
+                                onDragEnd = { edgeHint = null },
+                                onDragCancel = { edgeHint = null },
+                                onVerticalDrag = { _, dragAmount ->
+                                    val deltaDp = -dragAmount / density.density
+                                    dragBrightness =
+                                        (dragBrightness + deltaDp / 240f * 0.7f).coerceIn(0.3f, 1f)
+                                    onSettingsChange(latestSettings.copy(brightness = dragBrightness))
+                                    edgeHint = "亮度 ${(dragBrightness * 100).roundToInt()}%"
+                                }
+                            )
+                        }
+                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .fillMaxHeight()
+                        .width(48.dp)
+                        .pointerInput(Unit) {
+                            detectVerticalDragGesture(
+                                onDragStart = {
+                                    dragFontSize = latestSettings.fontSizeSp
+                                    edgeHint = "字号 ${dragFontSize.roundToInt()} sp"
+                                },
+                                onDragEnd = { edgeHint = null },
+                                onDragCancel = { edgeHint = null },
+                                onVerticalDrag = { _, dragAmount ->
+                                    val deltaDp = -dragAmount / density.density
+                                    dragFontSize =
+                                        (dragFontSize + deltaDp / 240f * 14f).coerceIn(14f, 28f)
+                                    onSettingsChange(latestSettings.copy(fontSizeSp = dragFontSize))
+                                    edgeHint = "字号 ${dragFontSize.roundToInt()} sp"
+                                }
+                            )
+                        }
+                )
+            }
+
+            // Transient value pill while an edge drag is active.
+            edgeHint?.let { hint ->
+                Surface(
+                    modifier = Modifier.align(Alignment.Center),
+                    shape = RoundedCornerShape(20.dp),
+                    color = Color.Black.copy(alpha = 0.72f)
+                ) {
+                    Text(
+                        text = hint,
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                        fontSize = 14.sp,
+                        color = Color.White
+                    )
                 }
             }
 
@@ -1074,6 +1173,7 @@ fun ReaderScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(max = screenHeight * 0.34f)
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 10.dp)
                     .navigationBarsPadding(),
