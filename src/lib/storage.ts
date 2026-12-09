@@ -21,6 +21,7 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   ttsPitch: 1.0,
   ttsSleepMinutes: 0,
   ttsStopAfterChapter: false,
+  ttsVoiceURI: '',
   bookshelfLayout: 'grid',
 };
 

@@ -40,6 +40,7 @@ export interface ReaderSettings {
   ttsPitch: number; // 0.7 - 1.4
   ttsSleepMinutes: number; // 0 = off, 15, 30, 45, 60
   ttsStopAfterChapter: boolean;
+  ttsVoiceURI: string;
   bookshelfLayout: 'grid' | 'list';
 }
 

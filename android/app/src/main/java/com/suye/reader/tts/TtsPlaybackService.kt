@@ -22,7 +22,9 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import androidx.core.app.NotificationCompat
 import com.suye.reader.MainActivity
+import com.suye.reader.model.TtsEngineInfo
 import com.suye.reader.model.TtsPlaybackState
+import com.suye.reader.model.TtsVoiceInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -115,6 +117,16 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
     private var utteranceSeq = 0L
     @Volatile
     private var activeUtteranceId = ""
+    @Volatile
+    private var preferredEnginePackage = ""
+    @Volatile
+    private var preferredVoiceName = ""
+    @Volatile
+    private var boundEnginePackage = ""
+    @Volatile
+    private var currentSystemDefaultEngine = ""
+    @Volatile
+    private var triedDefaultFallback = false
     private var mediaSession: MediaSession? = null
     private var audioManager: AudioManager? = null
     private var focusRequest: AudioFocusRequest? = null
@@ -129,7 +141,7 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
         super.onCreate()
         createNotificationChannel()
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        tts = TextToSpeech(this, this)
+        tts = createTtsInstance(preferredEnginePackage)
 
         mediaSession = MediaSession(this, "SuyeReaderTts").apply {
             setCallback(object : MediaSession.Callback() {
@@ -155,22 +167,174 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
         return START_NOT_STICKY
     }
 
-    private fun initTtsEngine() {
+    private fun createTtsInstance(enginePkg: String): TextToSpeech {
+        return if (enginePkg.isNotBlank()) {
+            TextToSpeech(this, this, enginePkg)
+        } else {
+            TextToSpeech(this, this)
+        }
+    }
+
+    private fun initTtsEngine(enginePkg: String = preferredEnginePackage) {
         ttsReady = false
+        boundEnginePackage = enginePkg
         runCatching {
             tts?.stop()
             tts?.shutdown()
         }
-        tts = TextToSpeech(this, this)
+        tts = createTtsInstance(enginePkg)
+    }
+
+    private fun applyPreferredVoiceOrLanguage(engineObj: TextToSpeech, voiceName: String) {
+        if (voiceName.isNotBlank()) {
+            val matched = runCatching {
+                engineObj.voices?.firstOrNull { it.name == voiceName }
+            }.getOrNull()
+            if (matched != null) {
+                val applied = runCatching { engineObj.setVoice(matched) }.getOrDefault(TextToSpeech.ERROR)
+                if (applied == TextToSpeech.SUCCESS) {
+                    return
+                }
+            }
+        }
+        val res = engineObj.setLanguage(Locale.SIMPLIFIED_CHINESE)
+        if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+            val zhRes = engineObj.setLanguage(Locale.CHINESE)
+            if (zhRes == TextToSpeech.LANG_MISSING_DATA || zhRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                engineObj.language = Locale.getDefault()
+            }
+        }
+    }
+
+    private fun syncEnginesAndVoicesState() {
+        val engineObj = tts ?: return
+        val sysDefault = runCatching { engineObj.defaultEngine.orEmpty() }.getOrDefault("")
+        currentSystemDefaultEngine = sysDefault
+        val engineList = runCatching { engineObj.engines.orEmpty() }.getOrDefault(emptyList())
+        val mappedEngines = engineList.map { info ->
+            TtsEngineInfo(
+                packageName = info.name,
+                label = info.label?.takeIf { it.isNotBlank() } ?: info.name,
+                isSystemDefault = info.name == sysDefault
+            )
+        }.sortedWith(
+            compareByDescending<TtsEngineInfo> { it.isSystemDefault }
+                .thenBy { it.label.lowercase() }
+        )
+
+        val activePkg = preferredEnginePackage.ifBlank { sysDefault }
+        val activeLabel = mappedEngines.firstOrNull { it.packageName == activePkg }?.label
+            ?: activePkg.ifBlank { "系统默认引擎" }
+
+        val voicesRaw = runCatching { engineObj.voices?.toList().orEmpty() }.getOrDefault(emptyList())
+        val defaultLang = Locale.getDefault().language.lowercase()
+        val mappedVoices = voicesRaw
+            .distinctBy { it.name }
+            .sortedWith(
+                compareBy<android.speech.tts.Voice>(
+                    { v ->
+                        val lang = v.locale?.language?.lowercase().orEmpty()
+                        when {
+                            lang == "zh" -> 0
+                            lang == defaultLang -> 1
+                            lang == "en" -> 2
+                            else -> 3
+                        }
+                    },
+                    { it.isNetworkConnectionRequired },
+                    { it.name.lowercase() }
+                )
+            )
+            .take(80)
+            .map { v ->
+                val localeStr = v.locale?.let { loc ->
+                    val disp = loc.getDisplayName(Locale.getDefault())
+                    disp.ifBlank { loc.toLanguageTag() }
+                }.orEmpty()
+                TtsVoiceInfo(
+                    name = v.name,
+                    localeLabel = localeStr,
+                    isNetworkRequired = v.isNetworkConnectionRequired
+                )
+            }
+
+        _state.value = _state.value.copy(
+            availableEngines = mappedEngines,
+            selectedEnginePackage = preferredEnginePackage,
+            activeEnginePackage = activePkg,
+            activeEngineLabel = activeLabel,
+            availableVoices = mappedVoices,
+            selectedVoiceName = preferredVoiceName
+        )
+    }
+
+    fun setPreferredEngine(
+        enginePackage: String,
+        voiceName: String,
+        resumeIfPlaying: Boolean = true
+    ) {
+        val engineChanged = preferredEnginePackage != enginePackage
+        val voiceChanged = preferredVoiceName != voiceName
+        preferredEnginePackage = enginePackage
+        preferredVoiceName = voiceName
+
+        if (engineChanged || tts == null) {
+            triedDefaultFallback = false
+            _state.value = _state.value.copy(
+                selectedEnginePackage = enginePackage,
+                selectedVoiceName = voiceName
+            )
+            val wasPlaying = resumeIfPlaying && _state.value.isPlaying
+            if (wasPlaying) {
+                activeUtteranceId = ""
+                pendingSpeakAfterInit = true
+            }
+            initTtsEngine(enginePackage)
+            return
+        }
+
+        if (voiceChanged) {
+            _state.value = _state.value.copy(selectedVoiceName = voiceName)
+            if (ttsReady) {
+                tts?.let { applyPreferredVoiceOrLanguage(it, voiceName) }
+                if (resumeIfPlaying && _state.value.isPlaying) {
+                    speakAt(_state.value.currentSentenceIndex)
+                }
+            }
+        } else if (ttsReady) {
+            syncEnginesAndVoicesState()
+        }
+    }
+
+    fun refreshEnginesAndVoices() {
+        val engineObj = tts ?: run {
+            initTtsEngine(preferredEnginePackage)
+            return
+        }
+        val latestSysDefault = runCatching { engineObj.defaultEngine.orEmpty() }.getOrDefault("")
+        if (preferredEnginePackage.isBlank() &&
+            latestSysDefault.isNotBlank() &&
+            currentSystemDefaultEngine.isNotBlank() &&
+            latestSysDefault != currentSystemDefaultEngine
+        ) {
+            val wasPlaying = _state.value.isPlaying
+            if (wasPlaying) {
+                activeUtteranceId = ""
+                pendingSpeakAfterInit = true
+            }
+            initTtsEngine("")
+        } else if (ttsReady) {
+            syncEnginesAndVoicesState()
+        }
     }
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
-            val res = tts?.setLanguage(Locale.SIMPLIFIED_CHINESE)
-            if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-                tts?.language = Locale.getDefault()
-            }
-            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            triedDefaultFallback = false
+            val engineObj = tts
+            if (engineObj != null) {
+                applyPreferredVoiceOrLanguage(engineObj, preferredVoiceName)
+                engineObj.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {}
                 override fun onDone(utteranceId: String?) {
                     serviceScope.launch {
@@ -228,10 +392,25 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
                         }
                     }
                 }
-            })
+                })
+            }
             ttsReady = true
+            syncEnginesAndVoicesState()
             if ((pendingSpeakAfterInit || _state.value.isPlaying) && queue.isNotEmpty()) {
                 pendingPlayOnReadyDispatch()
+            }
+        } else {
+            if (boundEnginePackage.isNotBlank() && !triedDefaultFallback) {
+                triedDefaultFallback = true
+                preferredEnginePackage = ""
+                preferredVoiceName = ""
+                _state.value = _state.value.copy(
+                    selectedEnginePackage = "",
+                    selectedVoiceName = ""
+                )
+                initTtsEngine("")
+            } else {
+                syncEnginesAndVoicesState()
             }
         }
     }

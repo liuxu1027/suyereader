@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.IBinder
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.view.KeyEvent
 import android.view.WindowManager
 import android.widget.Toast
@@ -69,6 +70,12 @@ class MainActivity : ComponentActivity() {
             val binder = service as? TtsPlaybackService.LocalBinder ?: return
             ttsService = binder.getService()
             serviceBound = true
+            val currentPrefs = prefsStore.loadSettings()
+            ttsService?.setPreferredEngine(
+                enginePackage = currentPrefs.ttsEnginePackage,
+                voiceName = currentPrefs.ttsVoiceName,
+                resumeIfPlaying = false
+            )
             lifecycleScope.launch {
                 ttsService?.state?.collectLatest { st ->
                     ttsUiState.value = st
@@ -219,6 +226,7 @@ class MainActivity : ComponentActivity() {
                             scope.launch { database.annotationDao().deleteById(annId) }
                         },
                         onOpenTts = { startUnitIdx, anchorText, charHint, autoPlay ->
+                            ttsService?.refreshEnginesAndVoices()
                             val queue = TtsPlaybackService.splitChunksToSentences(openedContent.plainChunks)
                             ttsService?.loadBookQueue(
                                 bookId = openedBook.id,
@@ -256,6 +264,35 @@ class MainActivity : ComponentActivity() {
                             settings = settings.copy(ttsStopAfterChapter = stop)
                             prefsStore.saveSettings(settings)
                             ttsService?.setStopAfterChapter(stop)
+                        },
+                        onSelectTtsEngine = { enginePkg ->
+                            val updated = settings.copy(
+                                ttsEnginePackage = enginePkg,
+                                ttsVoiceName = ""
+                            )
+                            settings = updated
+                            prefsStore.saveSettings(updated)
+                            ttsService?.setPreferredEngine(
+                                enginePackage = enginePkg,
+                                voiceName = "",
+                                resumeIfPlaying = true
+                            )
+                        },
+                        onSelectTtsVoice = { voiceName ->
+                            val updated = settings.copy(ttsVoiceName = voiceName)
+                            settings = updated
+                            prefsStore.saveSettings(updated)
+                            ttsService?.setPreferredEngine(
+                                enginePackage = updated.ttsEnginePackage,
+                                voiceName = voiceName,
+                                resumeIfPlaying = true
+                            )
+                        },
+                        onRefreshTtsEngines = {
+                            ttsService?.refreshEnginesAndVoices()
+                        },
+                        onOpenSystemTtsSettings = {
+                            openSystemTtsSettings()
                         }
                     )
                 } else {
@@ -401,6 +438,38 @@ class MainActivity : ComponentActivity() {
                 lastReadAt = now
             )
         )
+    }
+
+    override fun onResume() {
+        super.onResume()
+        ttsService?.refreshEnginesAndVoices()
+    }
+
+    private fun openSystemTtsSettings() {
+        val ttsSettingsIntent = Intent("com.android.settings.TTS_SETTINGS").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val opened = runCatching {
+            startActivity(ttsSettingsIntent)
+            true
+        }.getOrDefault(false)
+        if (!opened) {
+            val fallbackOpened = runCatching {
+                startActivity(
+                    Intent(Settings.ACTION_SETTINGS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
+                true
+            }.getOrDefault(false)
+            if (!fallbackOpened) {
+                Toast.makeText(
+                    this,
+                    "请前往系统设置中调整文字转语音输出引擎",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
     }
 
     override fun onDestroy() {

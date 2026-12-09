@@ -17,10 +17,13 @@ import {
 } from 'lucide-react';
 import { formatLabel } from '../lib/formatParsers';
 import {
+  getAvailableWebVoices,
   isWebTtsSupported,
   speakSentenceWeb,
   splitTextToSentences,
   stopWebTts,
+  subscribeWebVoicesChange,
+  type WebTtsVoiceOption,
 } from '../lib/ttsEngine';
 import type {
   AnnotationRecord,
@@ -128,9 +131,17 @@ export function ReaderView({
   const [ttsPlaying, setTtsPlaying] = useState(false);
   const [ttsSentenceIdx, setTtsSentenceIdx] = useState(0);
   const [sleepRemaining, setSleepRemaining] = useState(0);
+  const [webVoices, setWebVoices] = useState<WebTtsVoiceOption[]>(() => getAvailableWebVoices());
   const ttsPlayingRef = useRef(false);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+
+  useEffect(() => {
+    setWebVoices(getAvailableWebVoices());
+    return subscribeWebVoicesChange(() => {
+      setWebVoices(getAvailableWebVoices());
+    });
+  }, []);
 
   const sentences = useMemo(
     () => splitTextToSentences(parsed.plainTextChunks),
@@ -544,6 +555,7 @@ export function ReaderView({
         target.text,
         settingsRef.current.ttsRate,
         settingsRef.current.ttsPitch,
+        settingsRef.current.ttsVoiceURI,
         () => {
           if (!ttsPlayingRef.current) return;
           const nextIdx = idx + 1;
@@ -1746,15 +1758,24 @@ export function ReaderView({
           sleepRemainingSeconds={sleepRemaining}
           sleepMinutes={settings.ttsSleepMinutes}
           stopAfterChapter={settings.ttsStopAfterChapter}
+          voices={webVoices}
+          selectedVoiceURI={settings.ttsVoiceURI}
           onTogglePlay={toggleTtsPlay}
           onPrevSentence={() => handleTtsStep(-1)}
           onNextSentence={() => handleTtsStep(1)}
           onRateChange={(rate) => {
+            settingsRef.current = { ...settingsRef.current, ttsRate: rate };
             onSettingsChange({ ttsRate: rate });
             if (ttsPlaying) speakAt(ttsSentenceIdx);
           }}
           onPitchChange={(pitch) => {
+            settingsRef.current = { ...settingsRef.current, ttsPitch: pitch };
             onSettingsChange({ ttsPitch: pitch });
+            if (ttsPlaying) speakAt(ttsSentenceIdx);
+          }}
+          onVoiceChange={(ttsVoiceURI) => {
+            settingsRef.current = { ...settingsRef.current, ttsVoiceURI };
+            onSettingsChange({ ttsVoiceURI });
             if (ttsPlaying) speakAt(ttsSentenceIdx);
           }}
           onSleepMinutesChange={(minutes) => onSettingsChange({ ttsSleepMinutes: minutes })}

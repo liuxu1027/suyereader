@@ -59,8 +59,67 @@ export function splitTextToSentences(
   return result;
 }
 
+export interface WebTtsVoiceOption {
+  voiceURI: string;
+  name: string;
+  lang: string;
+  localService: boolean;
+}
+
 export function isWebTtsSupported(): boolean {
   return typeof window !== 'undefined' && 'speechSynthesis' in window;
+}
+
+export function getAvailableWebVoices(): WebTtsVoiceOption[] {
+  if (!isWebTtsSupported()) return [];
+  try {
+    const raw = window.speechSynthesis.getVoices() || [];
+    const seen = new Set<string>();
+    const mapped: WebTtsVoiceOption[] = [];
+    for (const v of raw) {
+      const uri = v.voiceURI || v.name;
+      if (!uri || seen.has(uri)) continue;
+      seen.add(uri);
+      mapped.push({
+        voiceURI: uri,
+        name: v.name || uri,
+        lang: v.lang || '',
+        localService: Boolean(v.localService),
+      });
+    }
+    const langPriority = (lang: string): number => {
+      const l = lang.toLowerCase();
+      if (l.startsWith('zh')) return 0;
+      if (l.startsWith('en')) return 1;
+      return 2;
+    };
+    return mapped.sort((a, b) => {
+      const pa = langPriority(a.lang);
+      const pb = langPriority(b.lang);
+      if (pa !== pb) return pa - pb;
+      if (a.localService !== b.localService) return a.localService ? -1 : 1;
+      return a.name.localeCompare(b.name, 'zh-CN');
+    });
+  } catch {
+    return [];
+  }
+}
+
+export function subscribeWebVoicesChange(onChange: () => void): () => void {
+  if (!isWebTtsSupported()) return () => {};
+  const synth = window.speechSynthesis;
+  const handler = () => onChange();
+  if (typeof synth.addEventListener === 'function') {
+    synth.addEventListener('voiceschanged', handler);
+    return () => synth.removeEventListener('voiceschanged', handler);
+  }
+  const prev = synth.onvoiceschanged;
+  synth.onvoiceschanged = handler;
+  return () => {
+    if (synth.onvoiceschanged === handler) {
+      synth.onvoiceschanged = prev || null;
+    }
+  };
 }
 
 let activeSpeechToken = 0;
@@ -86,6 +145,7 @@ export function speakSentenceWeb(
   text: string,
   rate: number,
   pitch: number,
+  voiceURI: string,
   onEnd: () => void,
   onError: () => void
 ): void {
@@ -117,6 +177,17 @@ export function speakSentenceWeb(
         const utterance = new SpeechSynthesisUtterance(text);
         const hasChinese = /[\u4e00-\u9fa5]/.test(text);
         utterance.lang = hasChinese ? 'zh-CN' : 'en-US';
+        if (voiceURI) {
+          const matchedVoice = synth
+            .getVoices()
+            .find((v) => v.voiceURI === voiceURI || v.name === voiceURI);
+          if (matchedVoice) {
+            utterance.voice = matchedVoice;
+            if (matchedVoice.lang) {
+              utterance.lang = matchedVoice.lang;
+            }
+          }
+        }
         utterance.rate = Math.min(2.2, Math.max(0.5, rate));
         utterance.pitch = Math.min(1.5, Math.max(0.6, pitch));
         utterance.onend = () => {

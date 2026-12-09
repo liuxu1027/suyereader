@@ -157,6 +157,8 @@ data class ReaderSettings(
     val ttsPitch: Float = 1.0f,
     val ttsSleepMinutes: Int = 0,
     val ttsStopAfterChapter: Boolean = false,
+    val ttsEnginePackage: String = "",
+    val ttsVoiceName: String = "",
     val bookshelfGridView: Boolean = true
 )
 
@@ -195,6 +197,18 @@ data class ParsedBookContent(
     val cleanup: () -> Unit = {}
 )
 
+data class TtsEngineInfo(
+    val packageName: String,
+    val label: String,
+    val isSystemDefault: Boolean = false
+)
+
+data class TtsVoiceInfo(
+    val name: String,
+    val localeLabel: String,
+    val isNetworkRequired: Boolean = false
+)
+
 data class TtsPlaybackState(
     val isPlaying: Boolean = false,
     val bookId: String = "",
@@ -208,5 +222,11 @@ data class TtsPlaybackState(
     val speechRate: Float = 1.0f,
     val pitch: Float = 1.0f,
     val sleepRemainingSeconds: Int = 0,
-    val stopAfterChapter: Boolean = false
+    val stopAfterChapter: Boolean = false,
+    val availableEngines: List<TtsEngineInfo> = emptyList(),
+    val selectedEnginePackage: String = "",
+    val activeEnginePackage: String = "",
+    val activeEngineLabel: String = "",
+    val availableVoices: List<TtsVoiceInfo> = emptyList(),
+    val selectedVoiceName: String = ""
 )

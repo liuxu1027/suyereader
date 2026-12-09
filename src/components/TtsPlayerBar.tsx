@@ -1,5 +1,5 @@
 import { Pause, Play, SkipBack, SkipForward, Timer, X } from 'lucide-react';
-import type { TtsSentence } from '../lib/ttsEngine';
+import type { TtsSentence, WebTtsVoiceOption } from '../lib/ttsEngine';
 
 interface TtsPlayerBarProps {
   isPlaying: boolean;
@@ -12,11 +12,14 @@ interface TtsPlayerBarProps {
   sleepRemainingSeconds: number;
   sleepMinutes: number;
   stopAfterChapter: boolean;
+  voices: WebTtsVoiceOption[];
+  selectedVoiceURI: string;
   onTogglePlay: () => void;
   onPrevSentence: () => void;
   onNextSentence: () => void;
   onRateChange: (rate: number) => void;
   onPitchChange: (pitch: number) => void;
+  onVoiceChange: (voiceURI: string) => void;
   onSleepMinutesChange: (minutes: number) => void;
   onToggleStopAfterChapter: () => void;
   onClose: () => void;
@@ -39,11 +42,14 @@ export function TtsPlayerBar({
   sleepRemainingSeconds,
   sleepMinutes,
   stopAfterChapter,
+  voices,
+  selectedVoiceURI,
   onTogglePlay,
   onPrevSentence,
   onNextSentence,
   onRateChange,
   onPitchChange,
+  onVoiceChange,
   onSleepMinutesChange,
   onToggleStopAfterChapter,
   onClose,
@@ -125,8 +131,28 @@ export function TtsPlayerBar({
           </button>
         </div>
 
-        {/* Speed, Pitch & Sleep Timer */}
+        {/* Voice, Speed, Pitch & Sleep Timer */}
         <div className="flex flex-wrap items-center gap-2 text-xs">
+          {isSupported && (
+            <label className="flex items-center gap-1.5 text-[var(--paper-muted)]">
+              <span className="whitespace-nowrap">音色</span>
+              <select
+                value={selectedVoiceURI}
+                onChange={(e) => onVoiceChange(e.target.value)}
+                className="min-h-[38px] max-w-[168px] px-2 rounded-lg border border-[var(--paper-border)] bg-[var(--paper-bg)] text-[var(--paper-ink)] truncate focus:outline-none focus:border-[var(--paper-accent)]"
+                aria-label="选择朗读音色"
+              >
+                <option value="">自动匹配（跟随语言）</option>
+                {voices.map((v) => (
+                  <option key={v.voiceURI} value={v.voiceURI}>
+                    {v.name}
+                    {v.lang ? ` (${v.lang})` : ''}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+
           <label className="flex items-center gap-1.5 text-[var(--paper-muted)]">
             <span className="whitespace-nowrap">语速</span>
             <select

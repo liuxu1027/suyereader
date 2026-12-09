@@ -53,6 +53,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -65,6 +66,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Tune
@@ -236,7 +238,11 @@ fun ReaderScreen(
     onTtsRateChange: (Float) -> Unit,
     onTtsPitchChange: (Float) -> Unit,
     onTtsSleepMinutes: (Int) -> Unit,
-    onTtsStopAfterChapter: (Boolean) -> Unit
+    onTtsStopAfterChapter: (Boolean) -> Unit,
+    onSelectTtsEngine: (String) -> Unit,
+    onSelectTtsVoice: (String) -> Unit,
+    onRefreshTtsEngines: () -> Unit,
+    onOpenSystemTtsSettings: () -> Unit
 ) {
     val paper = LocalPaperColors.current
     val scope = rememberCoroutineScope()
@@ -271,6 +277,7 @@ fun ReaderScreen(
     var initialTocTab by remember { mutableIntStateOf(0) }
     var showTypographySheet by remember { mutableStateOf(false) }
     var showTtsBar by remember { mutableStateOf(false) }
+    var showTtsEngineSheet by remember { mutableStateOf(false) }
 
     var noteComposer by remember { mutableStateOf<NoteComposerState?>(null) }
     var activeSelectionPayload by remember { mutableStateOf<SelectionToolbarPayload?>(null) }
@@ -287,7 +294,12 @@ fun ReaderScreen(
     // Gestures stay off while any sheet / composer / selection toolbar is open, so a
     // vertical drag there never leaks into a brightness or font-size change.
     val edgeGesturesEnabled =
-        previewImagePath == null && !showTypographySheet && !showTocSheet && noteComposer == null && activeSelectionPayload == null
+        previewImagePath == null &&
+            !showTypographySheet &&
+            !showTocSheet &&
+            !showTtsEngineSheet &&
+            noteComposer == null &&
+            activeSelectionPayload == null
     val screenHeight = LocalConfiguration.current.screenHeightDp.dp
 
     val customToolbar = remember {
@@ -413,6 +425,7 @@ fun ReaderScreen(
             activeSelectionPayload != null -> customToolbar.hide()
             showTypographySheet -> showTypographySheet = false
             showTocSheet -> showTocSheet = false
+            showTtsEngineSheet -> showTtsEngineSheet = false
             showTtsBar -> showTtsBar = false
             showBars -> showBars = false
             else -> exitReaderWithSave()
@@ -847,6 +860,10 @@ fun ReaderScreen(
                         onPitchChange = onTtsPitchChange,
                         onSleepChange = onTtsSleepMinutes,
                         onStopAfterChapter = onTtsStopAfterChapter,
+                        onOpenEngineSheet = {
+                            onRefreshTtsEngines()
+                            showTtsEngineSheet = true
+                        },
                         onClose = { showTtsBar = false }
                     )
                 }
@@ -1575,6 +1592,25 @@ fun ReaderScreen(
 
                 Spacer(modifier = Modifier.height(10.dp))
             }
+        }
+    }
+
+    if (showTtsEngineSheet) {
+        val ttsSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showTtsEngineSheet = false },
+            sheetState = ttsSheetState,
+            containerColor = paper.elevated
+        ) {
+            TtsEngineSelectorSheetContent(
+                state = ttsState,
+                paper = paper,
+                onSelectEngine = onSelectTtsEngine,
+                onSelectVoice = onSelectTtsVoice,
+                onRefresh = onRefreshTtsEngines,
+                onOpenSystemSettings = onOpenSystemTtsSettings,
+                onClose = { showTtsEngineSheet = false }
+            )
         }
     }
 }
@@ -3040,6 +3076,7 @@ private fun TtsBottomDock(
     onPitchChange: (Float) -> Unit,
     onSleepChange: (Int) -> Unit,
     onStopAfterChapter: (Boolean) -> Unit,
+    onOpenEngineSheet: () -> Unit,
     onClose: () -> Unit
 ) {
     val paper = LocalPaperColors.current
@@ -3059,10 +3096,13 @@ private fun TtsBottomDock(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
+                    val engineSuffix = if (state.activeEngineLabel.isNotBlank()) " · ${state.activeEngineLabel}" else ""
                     Text(
-                        text = "${state.currentUnitLabel.ifEmpty { "语音朗读" }} · ${state.currentSentenceIndex + 1}/${state.totalSentences.coerceAtLeast(1)}",
+                        text = "${state.currentUnitLabel.ifEmpty { "语音朗读" }} · ${state.currentSentenceIndex + 1}/${state.totalSentences.coerceAtLeast(1)}$engineSuffix",
                         fontSize = 11.sp,
-                        color = paper.muted
+                        color = paper.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = state.currentSentenceText.ifEmpty { "点击播放开始后台听书（支持锁屏控制）" },
@@ -3072,8 +3112,27 @@ private fun TtsBottomDock(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                IconButton(onClick = onClose) {
-                    Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = paper.muted)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onOpenEngineSheet,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        border = BorderStroke(1.dp, paper.border)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Settings,
+                            contentDescription = null,
+                            tint = paper.accent,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("引擎", fontSize = 11.sp, color = paper.ink)
+                    }
+                    IconButton(onClick = onClose) {
+                        Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = paper.muted)
+                    }
                 }
             }
 
@@ -3169,6 +3228,258 @@ private fun TtsBottomDock(
                         onCheckedChange = onStopAfterChapter
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TtsEngineSelectorSheetContent(
+    state: TtsPlaybackState,
+    paper: PaperColors,
+    onSelectEngine: (String) -> Unit,
+    onSelectVoice: (String) -> Unit,
+    onRefresh: () -> Unit,
+    onOpenSystemSettings: () -> Unit,
+    onClose: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(500.dp)
+            .navigationBarsPadding()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "TTS 语音引擎与音色",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = paper.ink
+                )
+                Text(
+                    text = "当前生效：${state.activeEngineLabel.ifEmpty { "系统默认" }}（仅作用于本应用）",
+                    fontSize = 11.sp,
+                    color = paper.muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                IconButton(onClick = onRefresh) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "刷新引擎列表", tint = paper.muted)
+                }
+                OutlinedButton(
+                    onClick = onOpenSystemSettings,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    border = BorderStroke(1.dp, paper.border)
+                ) {
+                    Text("系统 TTS 设置", fontSize = 11.sp, color = paper.accent)
+                }
+            }
+        }
+
+        HorizontalDivider(color = paper.border)
+
+        LazyColumn(
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            item {
+                Text("已安装的 TTS 服务引擎", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = paper.muted)
+            }
+
+            item {
+                val selected = state.selectedEnginePackage.isBlank()
+                Surface(
+                    onClick = { onSelectEngine("") },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (selected) paper.accentSoft else paper.surface,
+                    border = BorderStroke(1.dp, if (selected) paper.accent else paper.border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "跟随系统默认",
+                                fontSize = 14.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (selected) paper.accent else paper.ink
+                            )
+                            Text(
+                                text = "自动采用手机系统中当前设定的默认 TTS 引擎",
+                                fontSize = 11.sp,
+                                color = paper.muted
+                            )
+                        }
+                        if (selected) {
+                            Icon(Icons.Rounded.Check, contentDescription = "已选中", tint = paper.accent, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+
+            itemsIndexed(state.availableEngines) { _, engine ->
+                val selected = state.selectedEnginePackage == engine.packageName
+                Surface(
+                    onClick = { onSelectEngine(engine.packageName) },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (selected) paper.accentSoft else paper.surface,
+                    border = BorderStroke(1.dp, if (selected) paper.accent else paper.border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = engine.label,
+                                fontSize = 14.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (selected) paper.accent else paper.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = engine.packageName + if (engine.isSystemDefault) " · 系统当前默认" else "",
+                                fontSize = 11.sp,
+                                color = paper.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (selected) {
+                            Icon(Icons.Rounded.Check, contentDescription = "已选中", tint = paper.accent, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+
+            if (state.availableEngines.isEmpty()) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = paper.surface,
+                        border = BorderStroke(1.dp, paper.border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "暂未检测到更多 TTS 引擎，请点击右上角刷新或前往系统 TTS 设置检查安装情况。",
+                            fontSize = 12.sp,
+                            color = paper.muted,
+                            modifier = Modifier.padding(14.dp)
+                        )
+                    }
+                }
+            }
+
+            if (state.availableVoices.isNotEmpty()) {
+                item {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "当前引擎可用音色 (${state.availableVoices.size})",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = paper.muted
+                    )
+                }
+
+                item {
+                    val isAutoVoice = state.selectedVoiceName.isBlank()
+                    Surface(
+                        onClick = { onSelectVoice("") },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isAutoVoice) paper.accentSoft else paper.surface,
+                        border = BorderStroke(1.dp, if (isAutoVoice) paper.accent else paper.border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "自动选择音色（中文优先）",
+                                fontSize = 13.sp,
+                                fontWeight = if (isAutoVoice) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (isAutoVoice) paper.accent else paper.ink
+                            )
+                            if (isAutoVoice) {
+                                Icon(Icons.Rounded.Check, contentDescription = "已选中", tint = paper.accent, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
+
+                itemsIndexed(state.availableVoices) { _, voice ->
+                    val selected = state.selectedVoiceName == voice.name
+                    Surface(
+                        onClick = { onSelectVoice(voice.name) },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (selected) paper.accentSoft else paper.surface,
+                        border = BorderStroke(1.dp, if (selected) paper.accent else paper.border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = voice.name,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) paper.accent else paper.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                val detail = voice.localeLabel + if (voice.isNetworkRequired) " · 在线音色" else " · 本地音色"
+                                Text(
+                                    text = detail.trim(' ', '·'),
+                                    fontSize = 11.sp,
+                                    color = paper.muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (selected) {
+                                Icon(Icons.Rounded.Check, contentDescription = "已选中", tint = paper.accent, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(color = paper.border)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.End
+        ) {
+            Button(
+                onClick = onClose,
+                colors = ButtonDefaults.buttonColors(containerColor = paper.accent)
+            ) {
+                Text("完成", color = paper.accentInk)
             }
         }
     }

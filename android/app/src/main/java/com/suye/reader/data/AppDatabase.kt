@@ -149,6 +149,8 @@ class PreferencesStore(context: Context) {
             ttsPitch = prefs.getFloat("ttsPitch", 1.0f),
             ttsSleepMinutes = 0,
             ttsStopAfterChapter = prefs.getBoolean("stopAfterChapter", false),
+            ttsEnginePackage = prefs.getString("ttsEnginePackage", "") ?: "",
+            ttsVoiceName = prefs.getString("ttsVoiceName", "") ?: "",
             bookshelfGridView = prefs.getBoolean("bookshelfGridView", true)
         )
     }
@@ -170,6 +172,8 @@ class PreferencesStore(context: Context) {
             .putFloat("ttsRate", settings.ttsRate)
             .putFloat("ttsPitch", settings.ttsPitch)
             .putBoolean("stopAfterChapter", settings.ttsStopAfterChapter)
+            .putString("ttsEnginePackage", settings.ttsEnginePackage)
+            .putString("ttsVoiceName", settings.ttsVoiceName)
             .putBoolean("bookshelfGridView", settings.bookshelfGridView)
             .apply()
     }
