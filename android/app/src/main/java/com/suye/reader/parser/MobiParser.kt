@@ -369,20 +369,20 @@ object MobiParser {
             .ifEmpty { listOf(rawHtml) }
 
         // Split oversized single-stream HTML on <h1>/<h2> markers if <mbp:pagebreak/> was absent
-        val rawParts = if (initialParts.size == 1 && initialParts[0].length > 16000) {
+        val candidateParts = if (initialParts.size == 1 && initialParts[0].length > 16000) {
             val hSplit = initialParts[0].split(Regex("(?=(?is)<h[12]\\b)"))
                 .filter { it.isNotBlank() }
             if (hSplit.size > 1) {
                 val merged = mutableListOf<String>()
-                val buf = StringBuilder()
+                val chunkBuf = StringBuilder()
                 for (piece in hSplit) {
-                    if (buf.length > 1200) {
-                        merged.add(buf.toString())
-                        buf.clear()
+                    if (chunkBuf.length > 1200) {
+                        merged.add(chunkBuf.toString())
+                        chunkBuf.clear()
                     }
-                    buf.append(piece)
+                    chunkBuf.append(piece)
                 }
-                if (buf.isNotEmpty()) merged.add(buf.toString())
+                if (chunkBuf.isNotEmpty()) merged.add(chunkBuf.toString())
                 merged
             } else {
                 initialParts

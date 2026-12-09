@@ -366,17 +366,19 @@ object DocumentParser {
             sections.add(DocumentSection(title = parsedTitle, paragraphs = listOf("未能提取章节正文。"), plainText = ""))
         }
 
-        val navBytes = navPath?.let { p ->
+        val resolvedNavPath = navPath
+        val resolvedNcxPath = ncxPath
+        val navBytes = resolvedNavPath?.let { p ->
             entries[p] ?: entries.entries.firstOrNull { it.key.equals(p, ignoreCase = true) }?.value
         }
-        val ncxBytes = ncxPath?.let { p ->
+        val ncxBytes = resolvedNcxPath?.let { p ->
             entries[p] ?: entries.entries.firstOrNull { it.key.equals(p, ignoreCase = true) }?.value
         }
         val parsedOutline = when {
-            navPath != null && navBytes != null ->
-                parseEpubNavOutline(navBytes) { href -> resolveEpubLink(navPath, href) }
-            ncxPath != null && ncxBytes != null ->
-                parseEpubNcxOutline(ncxBytes) { src -> resolveEpubLink(ncxPath, src) }
+            resolvedNavPath != null && navBytes != null ->
+                parseEpubNavOutline(navBytes) { href -> resolveEpubLink(resolvedNavPath, href) }
+            resolvedNcxPath != null && ncxBytes != null ->
+                parseEpubNcxOutline(ncxBytes) { src -> resolveEpubLink(resolvedNcxPath, src) }
             else -> emptyList()
         }
 
